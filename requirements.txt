@@ -1,0 +1,8 @@
+openai
+tavily-python
+python-dotenv
+requests
+beautifulsoup4
+lxml
+pandas
+openpyxl

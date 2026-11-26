@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+
+# 爬取和清洗生成的文件
+data/raw/*
+data/cleaned/*
+
+# 运行时生成的会话记录
+sessions/
