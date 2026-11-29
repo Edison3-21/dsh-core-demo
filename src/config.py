@@ -12,6 +12,7 @@ DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").s
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip()
 
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
+SERPER_API_KEY = os.getenv("SERPER_API_KEY", "").strip()
 
 # 数据目录：抓取的原始表格和清洗后的结果都放这里
 DATA_DIR = ROOT / "data"

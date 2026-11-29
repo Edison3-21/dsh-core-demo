@@ -6,7 +6,7 @@
 
 ## 功能
 
-- 联网搜索公开数据页面
+- 联网搜索公开数据页面，支持 DeepSeek、Tavily、Serper、DuckDuckGo 多个后端融合
 - 抓取网页标题、正文和页面链接
 - 提取网页 HTML 表格并保存为 CSV
 - 分析数据质量：行列数、重复行、缺失值、字段类型、前 5 行
@@ -18,11 +18,30 @@
 
 | 工具名 | 作用 | 输出 |
 |---|---|---|
-| `web-search` | 使用 Tavily 搜索公开信息或数据页面 | 最多 3 条结果和摘要 |
+| `web-search` | 多后端融合搜索公开信息或数据页面 | 最多 5 条去重结果和摘要 |
 | `web-fetch` | 抓取网页标题、正文和链接 | 页面文本预览 |
 | `extract-tables` | 提取网页中的 HTML 表格 | CSV 保存到 `data/raw/` |
 | `profile-data` | 查看数据质量 | 行列数、重复行、缺失值、字段类型、前 5 行 |
 | `clean-data` | 清洗数据文件 | CSV 保存到 `data/cleaned/` |
+
+### 多后端搜索融合
+
+`web-search` 默认使用 `backend="auto"`，会同时请求所有已配置的后端：
+
+| 后端 | 是否需要额外密钥 |
+|---|---|
+| DeepSeek Search | 复用 `DEEPSEEK_API_KEY`，无需额外申请 |
+| Tavily | 需要 `TAVILY_API_KEY` |
+| Serper | 需要 `SERPER_API_KEY` |
+| DuckDuckGo | 不需要密钥，但部分网络环境可能超时 |
+
+融合逻辑在 `src/tools.py`：
+
+- `available_backends()`：根据 `.env` 中配置的密钥决定启用哪些后端
+- `merge_results()`：按 URL 去重合并，保留第一次出现的顺序，并记录每条结果来自哪些后端
+- 单个后端失败不会影响整体搜索，最后会提示“部分后端失败”
+- 也可以手动指定后端，例如 `backend="deepseek"` 或 `backend="tavily"`
+
 
 `clean-data` 支持的主要参数：
 
@@ -89,11 +108,17 @@ DEEPSEEK_API_KEY=sk-你的密钥
 DEEPSEEK_BASE_URL=https://api.deepseek.com
 DEEPSEEK_MODEL=deepseek-chat
 
+# 可选：多一个搜索来源
 TAVILY_API_KEY=tvly-你的密钥
+
+# 可选：Serper 搜索后端
+SERPER_API_KEY=你的密钥
 
 # debug / info / off
 DSH_LOG=info
 ```
+
+DeepSeek 搜索后端会自动复用 `DEEPSEEK_API_KEY`，所以只填这一个密钥也能搜索；再加上 Tavily 或 Serper 就能演示多后端融合。
 
 `.env` 已被 `.gitignore` 忽略，不要提交到 GitHub。
 
@@ -118,6 +143,7 @@ python -m src.tui --no-log
 ## 使用示例
 
 ```text
+搜索 广州 天气 公开数据页面
 分析 data/sample/dirty_movies.csv 的数据质量
 清洗 data/sample/dirty_movies.csv
 抓取 https://example.com 的表格并保存
@@ -173,7 +199,7 @@ python -m src.tui --no-log
 .venv\Scripts\python.exe test_session.py
 ```
 
-当前共 13 项测试，覆盖：
+当前共 15 项测试，覆盖：
 
 - Session 事件与会话
 - 上下文裁剪
@@ -183,6 +209,8 @@ python -m src.tui --no-log
 - 文件路径限制
 - 网页正文解析
 - HTML 表格解析
+- 多后端搜索结果合并去重
+- 多后端失败时自动回退
 - 工具调用后自动汇总
 - 最大步数强制汇总
 - 非法工具参数
@@ -216,6 +244,7 @@ python -m src.tui --no-log
 - 清洗是规则式基础清洗，没有异常值检测、日期标准化、按业务主键去重
 - 对话上下文保存在内存中，`/clear` 或重启后清空
 - 单 Agent 顺序执行工具，没有并行和多 Agent 协作
+- 搜索后端依赖网络和密钥：DeepSeek 复用现有密钥最稳定；DuckDuckGo 在部分网络环境会超时，属于正常回退
 
 ## 中期检查对照
 
@@ -223,6 +252,7 @@ python -m src.tui --no-log
 |---|---|
 | `web-search` 工具 | `src/tools.py` |
 | `web-fetch` 工具 | `src/tools.py` |
+| 多 search backend 融合 | `available_backends()` + `merge_results()`（`src/tools.py`） |
 | dsh 最小形态 Agent | `src/agent.py` + `src/llm.py` |
 | 命令行聊天 | `src/tui.py` |
 | 回归测试 | `test_session.py` |

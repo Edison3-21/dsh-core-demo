@@ -8,7 +8,7 @@ from src.core.event import SessionEvent
 from src.core.session import Session
 from src.data_tools import clean_data, profile_data
 from src.log import set_log_level
-from src.tools import extract_page_content, parse_html_tables
+from src.tools import extract_page_content, merge_results, parse_html_tables
 
 set_log_level("off")
 
@@ -169,6 +169,28 @@ def test_table_parser():
     print("[通过] HTML 表格解析测试通过")
 
 
+def test_merge_search_results():
+    groups = [
+        ("tavily", [
+            {"title": "A", "url": "https://a.com/", "content": "a"},
+            {"title": "B", "url": "https://b.com", "content": "b"},
+        ]),
+        ("duckduckgo", [
+            {"title": "A2", "url": "https://a.com", "content": "a2"},
+            {"title": "C", "url": "https://c.com", "content": "c"},
+        ]),
+    ]
+    merged = merge_results(groups)
+
+    assert len(merged) == 3
+    assert merged[0]["url"] == "https://a.com/"
+    assert merged[0]["backends"] == ["tavily", "duckduckgo"]
+    assert [item["url"] for item in merged] == [
+        "https://a.com/", "https://b.com", "https://c.com"
+    ]
+    print("[通过] 多后端搜索结果合并测试通过")
+
+
 async def test_tool_then_summarize():
     async def fake_tool(query):
         return f"搜索结果：{query}今天是晴天"
@@ -279,6 +301,29 @@ async def test_unknown_tool_and_multi_turn():
     print("[通过] 未知工具 + 多轮输入测试通过")
 
 
+async def test_web_search_fallback():
+    import src.tools as tools
+
+    async def ok_backend(query):
+        return "", [{"title": "OK", "url": "https://example.com/ok", "content": "good"}]
+
+    async def bad_backend(query):
+        raise RuntimeError("network down")
+
+    original = tools.available_backends
+    tools.available_backends = lambda: {"bad": bad_backend, "ok": ok_backend}
+    try:
+        text = await tools.web_search("测试", backend="auto")
+    finally:
+        tools.available_backends = original
+
+    assert "搜索后端：ok" in text
+    assert "https://example.com/ok" in text
+    assert "部分后端失败" in text
+    assert "bad" in text
+    print("[通过] 多后端失败回退测试通过")
+
+
 async def main():
     test_session_core()
     test_trim_messages()
@@ -288,11 +333,13 @@ async def main():
     test_path_guard()
     test_page_parser()
     test_table_parser()
+    test_merge_search_results()
     await test_tool_then_summarize()
     await test_max_step_forces_summary()
     await test_bad_tool_arguments()
     await test_sync_tool_support()
     await test_unknown_tool_and_multi_turn()
+    await test_web_search_fallback()
     print("\n全部测试通过")
 
 

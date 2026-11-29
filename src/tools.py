@@ -8,11 +8,19 @@ import requests
 from bs4 import BeautifulSoup
 from tavily import TavilyClient
 
-from src.config import RAW_DIR, TAVILY_API_KEY
+from src.config import (
+    DEEPSEEK_API_KEY,
+    DEEPSEEK_BASE_URL,
+    RAW_DIR,
+    SERPER_API_KEY,
+    TAVILY_API_KEY,
+)
 from src.data_tools import DATA_TOOL_DEFINITIONS, DATA_TOOL_MAP
 from src.log import log
 
 MAX_RESULTS = 3
+MAX_MERGED_RESULTS = 5
+SEARCH_BACKENDS = ("auto", "deepseek", "tavily", "serper", "duckduckgo")
 MAX_CONTENT_CHARS = 500
 MAX_PAGE_CHARS = 3000
 MAX_LINKS = 10
@@ -34,43 +42,207 @@ def _get_client():
     return _client
 
 
-async def web_search(query: str) -> str:
+def _clean_result(title, url, content):
+    """把不同后端返回的字段整理成统一格式。"""
+    content = (content or "").strip().replace("\n", " ")
+    if len(content) > MAX_CONTENT_CHARS:
+        content = content[:MAX_CONTENT_CHARS] + "..."
+    return {
+        "title": (title or "").strip() or "(无标题)",
+        "url": (url or "").strip(),
+        "content": content,
+    }
+
+
+async def search_deepseek(query: str):
+    """DeepSeek 官方搜索接口，复用 DEEPSEEK_API_KEY，不需要另外注册。"""
+    if not DEEPSEEK_API_KEY:
+        return "", []
+
+    def call():
+        resp = requests.post(
+            DEEPSEEK_BASE_URL.rstrip("/") + "/v1/tools/search",
+            headers={
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={"query": query, "count": MAX_RESULTS, "need_content": False},
+            timeout=REQUEST_TIMEOUT,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    data = await asyncio.to_thread(call)
+    results = []
+    for item in (data.get("results") or [])[:MAX_RESULTS]:
+        url = (item.get("url") or "").strip()
+        if url:
+            snippet = item.get("summary") or item.get("snippet") or item.get("content")
+            results.append(_clean_result(item.get("title"), url, snippet))
+    return "", results
+
+
+async def search_tavily(query: str):
+    """Tavily 后端，返回 (综合回答, 结果列表)。"""
+    # TavilyClient 是同步库，放到线程里跑，避免卡住整个异步事件循环
+    res = await asyncio.to_thread(
+        _get_client().search,
+        query=query,
+        max_results=MAX_RESULTS,
+        include_answer=True,
+    )
+    if not isinstance(res, dict):
+        return "", []
+
+    answer = (res.get("answer") or "").strip()
+    results = []
+    for item in res.get("results", []):
+        url = (item.get("url") or "").strip()
+        if url:
+            results.append(_clean_result(item.get("title"), url, item.get("content")))
+    return answer, results
+
+
+async def search_serper(query: str):
+    """Serper 后端，返回 (综合回答, 结果列表)。"""
+    if not SERPER_API_KEY:
+        return "", []
+
+    def call():
+        resp = requests.post(
+            "https://google.serper.dev/search",
+            headers={
+                "X-API-KEY": SERPER_API_KEY,
+                "Content-Type": "application/json",
+            },
+            json={"q": query, "num": MAX_RESULTS},
+            timeout=REQUEST_TIMEOUT,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    data = await asyncio.to_thread(call)
+    results = []
+    for item in (data.get("organic") or [])[:MAX_RESULTS]:
+        url = (item.get("link") or "").strip()
+        if url:
+            results.append(_clean_result(item.get("title"), url, item.get("snippet")))
+    return "", results
+
+
+async def search_duckduckgo(query: str):
+    """DuckDuckGo 后端，不需要 API 密钥。"""
+    def call():
+        try:
+            from ddgs import DDGS
+        except ImportError:
+            try:
+                from duckduckgo_search import DDGS
+            except ImportError:
+                raise RuntimeError("未安装 ddgs，请执行 pip install -r requirements.txt") from None
+        return list(DDGS().text(query, max_results=MAX_RESULTS) or [])
+
+    items = await asyncio.to_thread(call)
+    results = []
+    for item in items:
+        url = (item.get("href") or "").strip()
+        if url:
+            results.append(_clean_result(item.get("title"), url, item.get("body")))
+    return "", results
+
+
+def available_backends():
+    """返回当前可用的后端；DuckDuckGo 不需要密钥，所以总会加入。"""
+    backends = {}
+    if DEEPSEEK_API_KEY:
+        backends["deepseek"] = search_deepseek
+    if TAVILY_API_KEY:
+        backends["tavily"] = search_tavily
+    if SERPER_API_KEY:
+        backends["serper"] = search_serper
+    backends["duckduckgo"] = search_duckduckgo
+    return backends
+
+
+def merge_results(groups):
+    """把多个后端的结果按 URL 去重合并，保留第一次出现的顺序。"""
+    merged = []
+    index = {}
+    for backend, results in groups:
+        for item in results:
+            url = (item.get("url") or "").strip()
+            key = url.rstrip("/").lower()
+            if not key:
+                continue
+            if key in index:
+                existing = merged[index[key]]
+                if backend not in existing["backends"]:
+                    existing["backends"].append(backend)
+                continue
+            index[key] = len(merged)
+            merged.append({
+                "title": item.get("title") or "(无标题)",
+                "url": url,
+                "content": item.get("content") or "",
+                "backends": [backend],
+            })
+    return merged
+
+
+async def web_search(query: str, backend: str = "auto") -> str:
     query = (query or "").strip()
     if not query:
         return "搜索失败：搜索关键词不能为空。"
-    if not TAVILY_API_KEY:
-        return "搜索失败：未配置 TAVILY_API_KEY，请在 .env 文件中填写搜索服务密钥。"
 
-    try:
-        # TavilyClient 是同步库，放到线程里跑，避免卡住整个异步事件循环
-        res = await asyncio.to_thread(
-            _get_client().search,
-            query=query,
-            max_results=MAX_RESULTS,
-            include_answer=True,
-        )
-    except Exception as e:
-        log(f"[工具] web-search 异常：{e}", "debug")
-        return f"搜索失败：{str(e)[:200]}，可能是网络问题或搜索服务异常。"
+    backend = str(backend or "auto").strip().lower()
+    if backend not in SEARCH_BACKENDS:
+        return f"搜索失败：不支持的后端 {backend}，可选 auto、deepseek、tavily、serper、duckduckgo。"
 
-    if not isinstance(res, dict):
-        return "搜索失败：搜索服务返回了无法识别的数据。"
+    all_backends = available_backends()
+    if backend == "auto":
+        selected = all_backends
+    elif backend in all_backends:
+        selected = {backend: all_backends[backend]}
+    else:
+        return f"搜索失败：后端 {backend} 未配置。请检查 .env 中的密钥，或改用 auto/duckduckgo。"
 
+    answers = []
+    groups = []
+    errors = []
+    used = []
+    for name, func in selected.items():
+        try:
+            answer, results = await func(query)
+        except Exception as e:
+            errors.append(f"{name}: {str(e)[:80]}")
+            log(f"[工具] {name} 搜索失败：{e}", "debug")
+            continue
+        if answer:
+            answers.append(answer)
+        if results:
+            groups.append((name, results))
+            used.append(name)
+
+    if not groups:
+        message = "搜索失败：所有后端都没有返回结果。"
+        if errors:
+            message += " 错误：" + "；".join(errors)
+        return message
+
+    merged = merge_results(groups)[:MAX_MERGED_RESULTS]
     lines = []
-    answer = (res.get("answer") or "").strip()
-    if answer:
-        lines.append(f"综合回答：{answer}")
-
-    for i, item in enumerate(res.get("results", []), 1):
-        title = (item.get("title") or "").strip()
-        url = (item.get("url") or "").strip()
-        content = (item.get("content") or "").strip().replace("\n", " ")
-        if len(content) > MAX_CONTENT_CHARS:
-            content = content[:MAX_CONTENT_CHARS] + "..."
-        lines.append(f"{i}. {title}\n   {url}\n   {content}")
-
-    if not lines:
-        return "没有搜到相关结果，可以换个关键词再试。"
+    if answers:
+        lines.append("综合回答：" + " ".join(answers))
+    lines.append("搜索后端：" + "、".join(used))
+    for i, item in enumerate(merged, 1):
+        backend_text = "/".join(item["backends"])
+        lines.append(
+            f"{i}. [{backend_text}] {item['title']}\n"
+            f"   {item['url']}\n"
+            f"   {item['content']}"
+        )
+    if errors:
+        lines.append("部分后端失败：" + "；".join(errors))
     return "\n".join(lines)
 
 
@@ -183,11 +355,16 @@ web_search_definition = {
     "type": "function",
     "function": {
         "name": "web-search",
-        "description": "联网搜索实时信息或公开数据页面，天气、新闻、数据来源等",
+        "description": "联网搜索实时信息或公开数据页面，支持 DeepSeek、Tavily、Serper、DuckDuckGo 多个后端，默认自动融合结果。",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "搜索关键词"}
+                "query": {"type": "string", "description": "搜索关键词"},
+                "backend": {
+                    "type": "string",
+                    "enum": ["auto", "deepseek", "tavily", "serper", "duckduckgo"],
+                    "description": "搜索后端，默认 auto：使用所有可用后端并合并去重",
+                },
             },
             "required": ["query"],
         },
