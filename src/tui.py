@@ -47,7 +47,7 @@ async def main(show_log=True):
 
     while True:
         try:
-            user_text = input("ubuntu@server:~/dsh-core-demo$ ")
+            user_text = input("dsh> ")
         except (EOFError, KeyboardInterrupt):
             print("\n再见")
             break
