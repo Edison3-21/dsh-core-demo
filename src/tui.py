@@ -8,22 +8,19 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.agent import run_agent
-from src.config import CLEANED_DIR, RAW_DIR, ROOT, SAMPLE_DIR
+from src.config import CLEANED_DIR, DEEPSEEK_MODEL, RAW_DIR, ROOT, SAMPLE_DIR
 from src.llm import LLM, LLMError
 from src.log import log_enabled, set_log_level
 from src.tools import TOOL_DEFINITIONS, tool_map
+from src.ui import paint
 
-BANNER = """============================================================
-  dsh · 数据爬虫与清洗 Agent
-============================================================
-直接输入需求，例如：
-  搜索广州天气，并告诉我数据来自哪些后端
-  抓取 https://example.com 的正文
-  分析 data/sample/dirty_movies.csv 的数据质量
-  清洗 data/sample/dirty_movies.csv
-
-命令：/help 帮助  /files 数据文件  /log 日志  /clear 清空上下文  exit 退出
-"""
+EXAMPLES = [
+    "搜索广州天气，并告诉我数据来自哪些后端",
+    "抓取 https://example.com 的正文",
+    "提取 https://example.com 页面里的表格",
+    "分析 data/sample/dirty_movies.csv 的数据质量",
+    "清洗 data/sample/dirty_movies.csv",
+]
 
 HELP = """示例：
   搜索广州天气，并告诉我数据来自哪些后端
@@ -38,6 +35,21 @@ HELP = """示例：
   /log     开启或关闭过程日志
   /clear   清空对话上下文
   exit     退出程序"""
+
+
+def print_banner():
+    line = "━" * 60
+    print(paint(line, "cyan"))
+    print(paint("  dsh  ·  数据爬虫与清洗 Agent", "bold", "cyan"))
+    print(paint("  DATA AGENT  ·  SEARCH / FETCH / EXTRACT / CLEAN", "dim"))
+    print(paint(line, "cyan"))
+    print(f"  模型 {DEEPSEEK_MODEL}    工具 {len(TOOL_DEFINITIONS)} 个    数据目录 data/")
+    print()
+    print("直接输入需求，例如：")
+    for item in EXAMPLES[:4]:
+        print(f"  · {item}")
+    print()
+    print(paint("命令：/help 帮助  /files 数据文件  /log 日志  /clear 清空上下文  exit 退出", "dim"))
 
 
 def fix_console_encoding():
@@ -57,17 +69,17 @@ async def main(show_log=True):
     try:
         llm = LLM()
     except LLMError as e:
-        print(f"\n[启动失败] {e}")
+        print(paint(f"\n[启动失败] {e}", "red"))
         return
 
     messages = []
-    print(BANNER)
+    print_banner()
 
     while True:
         try:
-            user_text = input("dsh> ")
+            user_text = input(paint("dsh ❯ ", "bold", "cyan"))
         except (EOFError, KeyboardInterrupt):
-            print("\n再见")
+            print(paint("\n再见", "dim"))
             break
 
         cmd = user_text.strip()
@@ -75,41 +87,42 @@ async def main(show_log=True):
             continue
 
         if cmd.lower() in ("exit", "quit"):
-            print("再见")
+            print(paint("再见", "dim"))
             break
         if cmd == "/help":
             print(HELP)
             continue
         if cmd == "/log":
             set_log_level("off" if log_enabled() else "info")
-            print(f"过程日志已{'关闭' if not log_enabled() else '开启'}")
+            state = "关闭" if not log_enabled() else "开启"
+            print(paint(f"过程日志已{state}", "green" if log_enabled() else "dim"))
             continue
         if cmd == "/files":
             for folder in (SAMPLE_DIR, RAW_DIR, CLEANED_DIR):
-                print(f"\n[{folder.relative_to(ROOT).as_posix()}]")
+                print(paint(f"\n[{folder.relative_to(ROOT).as_posix()}]", "cyan"))
                 files = sorted(p for p in folder.glob("*") if p.is_file()) if folder.exists() else []
                 if not files:
-                    print("  (暂无文件)")
+                    print(paint("  (暂无文件)", "dim"))
                 for file in files:
                     size = file.stat().st_size / 1024
-                    print(f"  - {file.name} ({size:.1f} KB)")
+                    print(f"  - {file.name} {paint(f'({size:.1f} KB)', 'dim')}")
             continue
         if cmd == "/clear":
             messages.clear()
-            print("已清空对话上下文")
+            print(paint("已清空对话上下文", "green"))
             continue
 
-        print("\n" + "-" * 60)
+        print(paint("\n" + "─" * 60, "dim"))
         started = time.time()
         try:
             answer = await run_agent(cmd, messages, llm, TOOL_DEFINITIONS, tool_map, max_step=8)
             if answer is not None:
-                print(f"[完成] 本轮用时 {time.time() - started:.1f} 秒")
+                print(paint(f"[完成] 本轮用时 {time.time() - started:.1f} 秒", "green"))
         except KeyboardInterrupt:
-            print("\n[已取消] 本轮请求已中断")
+            print(paint("\n[已取消] 本轮请求已中断", "yellow"))
         except Exception as e:
             # 兜底，保证单轮出错不会让整个对话退出
-            print(f"\n[错误] 本轮处理失败：{e}")
+            print(paint(f"\n[错误] 本轮处理失败：{e}", "red"))
 
 
 if __name__ == "__main__":

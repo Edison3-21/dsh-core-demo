@@ -29,7 +29,7 @@ def trim_messages(messages, max_messages=MAX_MESSAGES):
 
     if start > 0:
         del messages[:start]
-        log(f"[上下文] 已省略最早 {start} 条消息，保留最近 {len(messages)} 条")
+        log(f"[上下文] 已省略最早 {start} 条消息，保留最近 {len(messages)} 条", color="dim")
 
 
 def parse_arguments(raw):
@@ -66,7 +66,7 @@ async def run_agent(user_input, messages, llm, tool_definitions, tool_map, max_s
     trim_messages(messages)
 
     for step in range(1, max_step + 1):
-        log(f"\n[第 {step}/{max_step} 步] 正在思考...")
+        log(f"\n[第 {step}/{max_step} 步] 正在思考...", color="cyan")
 
         try:
             msg = await llm.generate(messages, tools=tool_definitions)
@@ -85,7 +85,7 @@ async def run_agent(user_input, messages, llm, tool_definitions, tool_map, max_s
             print(f"\n{answer}\n")
             return answer
 
-        log(f"[工具] 模型请求调用 {len(tool_calls)} 个工具")
+        log(f"[工具] 模型请求调用 {len(tool_calls)} 个工具", color="yellow")
 
         # 逐个执行本轮所有工具，并把结果写回上下文
         for index, tc in enumerate(tool_calls):
@@ -98,7 +98,7 @@ async def run_agent(user_input, messages, llm, tool_definitions, tool_map, max_s
             elif name not in tool_map:
                 result = f"工具调用失败：不存在名为 {name} 的工具。"
             else:
-                log(f"   -> {name} {json.dumps(args, ensure_ascii=False)}")
+                log(f"   -> {name} {json.dumps(args, ensure_ascii=False)}", color="dim")
                 try:
                     result = tool_map[name](**args)
                     # 工具既可以是 async 函数，也可以是普通函数
@@ -110,7 +110,7 @@ async def run_agent(user_input, messages, llm, tool_definitions, tool_map, max_s
                     result = f"工具调用失败：{e}"
 
             result = to_text(result)
-            log(f"   <- {name} 返回 {len(result)} 字")
+            log(f"   <- {name} 返回 {len(result)} 字", color="dim")
             messages.append({
                 "role": "tool",
                 "tool_call_id": call_id,
@@ -120,7 +120,7 @@ async def run_agent(user_input, messages, llm, tool_definitions, tool_map, max_s
         # 关键：这里不 return，继续下一轮，让模型拿到工具结果后自动汇总
 
     # 一直调用工具直到步数用完，强制模型不调用工具、直接汇总
-    log("\n[提示] 已达到最大工具调用轮数，停止搜索并汇总答案...")
+    log("\n[提示] 已达到最大工具调用轮数，停止搜索并汇总答案...", color="yellow")
     messages.append({"role": "user", "content": STOP_HINT})
     try:
         final_msg = await llm.generate(messages, tools=None)
