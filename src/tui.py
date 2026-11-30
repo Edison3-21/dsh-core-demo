@@ -96,8 +96,6 @@ def print_banner():
         (f"  模型 {DEEPSEEK_MODEL}", ()),
         (f"  工具 {len(TOOL_DEFINITIONS)} 个  ·  数据目录 data/", ()),
         ("", ()),
-        ("  汪！今天想抓点什么数据？", ("yellow",)),
-        ("", ()),
         ("  直接输入需求，例如：", ("bold",)),
         ("    · 搜索广州天气，并告诉我数据来自哪些后端", ()),
         ("    · 抓取 https://example.com 的正文", ()),
@@ -108,19 +106,16 @@ def print_banner():
         ("       /log 日志   /clear 清空   exit 退出", ("dim",)),
     ]
 
-    if ANSI_ON and width >= 96:
-        # 左边是文字说明，右边是彩色像素小狗
-        for i in range(max(len(left), len(DOG_ANSI_LINES))):
-            plain, styles = left[i] if i < len(left) else ("", ())
-            text = paint(plain, *styles)
-            text += " " * max(0, 62 - text_width(plain))
-            dog = DOG_ANSI_LINES[i] if i < len(DOG_ANSI_LINES) else ""
-            print(text + "  " + dog)
+    for plain, styles in left:
+        print(paint(plain, *styles))
+
+    print()
+    if ANSI_ON:
+        for line in DOG_ANSI_LINES:
+            print("    " + line)
     else:
-        for plain, styles in left:
-            print(paint(plain, *styles))
-        print()
         print(paint(DOG.strip("\n"), "bold"))
+    print(paint("  汪！今天想抓点什么数据？", "yellow"))
 
     print(paint("━" * width, "cyan"))
 
