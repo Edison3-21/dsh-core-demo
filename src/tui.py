@@ -1,6 +1,8 @@
 import asyncio
+import shutil
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 # 支持直接运行 python src/tui.py（这时项目根目录不在 sys.path 中）
@@ -12,7 +14,39 @@ from src.config import CLEANED_DIR, DEEPSEEK_MODEL, RAW_DIR, ROOT, SAMPLE_DIR
 from src.llm import LLM, LLMError
 from src.log import log_enabled, set_log_level
 from src.tools import TOOL_DEFINITIONS, tool_map
-from src.ui import paint
+from src.ui import ANSI_ON, paint
+
+MAX_BOX_WIDTH = 100
+
+
+def text_width(text):
+    """中文占两个字符宽度，计算边框对齐时要用。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
+def page_width():
+    return max(30, min(MAX_BOX_WIDTH, shutil.get_terminal_size((80, 20)).columns - 2))
+
+
+def read_question():
+    # 管道或关闭颜色时退化成普通输入，避免边框错位
+    if not ANSI_ON:
+        return input("dsh ❯ ")
+
+    width = page_width()
+    title = "─ 你的问题 "
+    top = "╭" + title + "─" * (width - text_width(title)) + "╮"
+    bottom = "╰" + "─" * width + "╯"
+
+    print(paint(top, "cyan"))
+    sys.stdout.write(paint("│ ", "cyan") + paint("❯ ", "bold", "magenta"))
+    # 先把右边框画到行尾，再把光标移回输入位置
+    sys.stdout.write("\0337" + f"\033[{width + 2}G" + paint("│", "cyan") + "\0338")
+    sys.stdout.flush()
+
+    text = input()
+    print(paint(bottom, "cyan"))
+    return text
 
 EXAMPLES = [
     "搜索广州天气，并告诉我数据来自哪些后端",
@@ -38,7 +72,7 @@ HELP = """示例：
 
 
 def print_banner():
-    line = "━" * 60
+    line = "━" * page_width()
     print(paint(line, "cyan"))
     print(paint("  dsh  ·  数据爬虫与清洗 Agent", "bold", "cyan"))
     print(paint("  DATA AGENT  ·  SEARCH / FETCH / EXTRACT / CLEAN", "dim"))
@@ -77,7 +111,7 @@ async def main(show_log=True):
 
     while True:
         try:
-            user_text = input(paint("dsh ❯ ", "bold", "cyan"))
+            user_text = read_question()
         except (EOFError, KeyboardInterrupt):
             print(paint("\n再见", "dim"))
             break
@@ -112,7 +146,7 @@ async def main(show_log=True):
             print(paint("已清空对话上下文", "green"))
             continue
 
-        print(paint("\n" + "─" * 60, "dim"))
+        print(paint("\n" + "─" * page_width(), "dim"))
         started = time.time()
         try:
             answer = await run_agent(cmd, messages, llm, TOOL_DEFINITIONS, tool_map, max_step=8)
