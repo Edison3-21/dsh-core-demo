@@ -27,6 +27,7 @@ def _enable_ansi():
 
 _enable_ansi()
 _COLOR_ON = sys.stdout.isatty() and not os.getenv("NO_COLOR")
+ANSI_ON = _COLOR_ON
 
 
 def paint(text, *styles):
