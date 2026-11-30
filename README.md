@@ -199,7 +199,7 @@ python -m src.tui --no-log
 .venv\Scripts\python.exe test_session.py
 ```
 
-当前共 15 项测试，覆盖：
+当前共 16 项测试，覆盖：
 
 - Session 事件与会话
 - 上下文裁剪
@@ -211,6 +211,7 @@ python -m src.tui --no-log
 - HTML 表格解析
 - 多后端搜索结果合并去重
 - 多后端失败时自动回退
+- 中文占位符密钥自动忽略
 - 工具调用后自动汇总
 - 最大步数强制汇总
 - 非法工具参数

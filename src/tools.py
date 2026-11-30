@@ -34,6 +34,11 @@ HEADERS = {
 _client = None
 
 
+def _key_ready(key: str) -> bool:
+    """密钥必须是配置好的 ASCII 字符串，中文占位符不算配置。"""
+    return bool(key) and key.isascii() and "你的" not in key
+
+
 def _get_client():
     # 第一次真正用到搜索时才创建客户端，没配密钥也不会影响程序启动
     global _client
@@ -56,7 +61,7 @@ def _clean_result(title, url, content):
 
 async def search_deepseek(query: str):
     """DeepSeek 官方搜索接口，复用 DEEPSEEK_API_KEY，不需要另外注册。"""
-    if not DEEPSEEK_API_KEY:
+    if not _key_ready(DEEPSEEK_API_KEY):
         return "", []
 
     def call():
@@ -105,7 +110,7 @@ async def search_tavily(query: str):
 
 async def search_serper(query: str):
     """Serper 后端，返回 (综合回答, 结果列表)。"""
-    if not SERPER_API_KEY:
+    if not _key_ready(SERPER_API_KEY):
         return "", []
 
     def call():
@@ -154,11 +159,11 @@ async def search_duckduckgo(query: str):
 def available_backends():
     """返回当前可用的后端；DuckDuckGo 不需要密钥，所以总会加入。"""
     backends = {}
-    if DEEPSEEK_API_KEY:
+    if _key_ready(DEEPSEEK_API_KEY):
         backends["deepseek"] = search_deepseek
-    if TAVILY_API_KEY:
+    if _key_ready(TAVILY_API_KEY):
         backends["tavily"] = search_tavily
-    if SERPER_API_KEY:
+    if _key_ready(SERPER_API_KEY):
         backends["serper"] = search_serper
     backends["duckduckgo"] = search_duckduckgo
     return backends

@@ -8,7 +8,7 @@ from src.core.event import SessionEvent
 from src.core.session import Session
 from src.data_tools import clean_data, profile_data
 from src.log import set_log_level
-from src.tools import extract_page_content, merge_results, parse_html_tables
+from src.tools import _key_ready, extract_page_content, merge_results, parse_html_tables
 
 set_log_level("off")
 
@@ -167,6 +167,13 @@ def test_table_parser():
     assert list(tables[0].columns) == ["城市", "温度"]
     assert tables[0].iloc[0]["城市"] == "广州"
     print("[通过] HTML 表格解析测试通过")
+
+
+def test_placeholder_key_ignored():
+    assert _key_ready("sk-abc123")
+    assert not _key_ready("")
+    assert not _key_ready("你的密钥")
+    print("[通过] 占位符密钥过滤测试通过")
 
 
 def test_merge_search_results():
@@ -333,6 +340,7 @@ async def main():
     test_path_guard()
     test_page_parser()
     test_table_parser()
+    test_placeholder_key_ignored()
     test_merge_search_results()
     await test_tool_then_summarize()
     await test_max_step_forces_summary()
