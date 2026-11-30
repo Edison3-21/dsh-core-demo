@@ -11,6 +11,7 @@ if __package__ in (None, ""):
 
 from src.agent import run_agent
 from src.config import CLEANED_DIR, DEEPSEEK_MODEL, RAW_DIR, ROOT, SAMPLE_DIR
+from src.dog_art import DOG_ANSI_LINES
 from src.llm import LLM, LLMError
 from src.log import log_enabled, set_log_level
 from src.tools import TOOL_DEFINITIONS, tool_map
@@ -84,21 +85,44 @@ HELP = """示例：
 
 
 def print_banner():
-    line = "━" * page_width()
-    print(paint(line, "cyan"))
-    print(paint("  dsh  ·  数据爬虫与清洗 Agent", "bold", "cyan"))
-    print(paint("  DATA AGENT  ·  SEARCH / FETCH / EXTRACT / CLEAN", "dim"))
-    print(paint(line, "cyan"))
-    print(paint(DOG.strip("\n"), "bold"))
-    print(paint("  汪！今天想抓点什么数据？", "yellow"))
-    print()
-    print(f"  模型 {DEEPSEEK_MODEL}    工具 {len(TOOL_DEFINITIONS)} 个    数据目录 data/")
-    print()
-    print("直接输入需求，例如：")
-    for item in EXAMPLES[:4]:
-        print(f"  · {item}")
-    print()
-    print(paint("命令：/help 帮助  /files 数据文件  /log 日志  /clear 清空上下文  exit 退出", "dim"))
+    width = page_width()
+    print(paint("━" * width, "cyan"))
+
+    left = [
+        ("  dsh  ·  数据爬虫与清洗 Agent", ("bold", "cyan")),
+        ("  DATA AGENT", ("dim",)),
+        ("  SEARCH / FETCH / EXTRACT / CLEAN", ("dim",)),
+        ("", ()),
+        (f"  模型 {DEEPSEEK_MODEL}", ()),
+        (f"  工具 {len(TOOL_DEFINITIONS)} 个  ·  数据目录 data/", ()),
+        ("", ()),
+        ("  汪！今天想抓点什么数据？", ("yellow",)),
+        ("", ()),
+        ("  直接输入需求，例如：", ("bold",)),
+        ("    · 搜索广州天气，并告诉我数据来自哪些后端", ()),
+        ("    · 抓取 https://example.com 的正文", ()),
+        ("    · 分析 data/sample/dirty_movies.csv", ()),
+        ("    · 清洗 data/sample/dirty_movies.csv", ()),
+        ("", ()),
+        ("  命令：/help 帮助   /files 文件", ("dim",)),
+        ("       /log 日志   /clear 清空   exit 退出", ("dim",)),
+    ]
+
+    if ANSI_ON and width >= 96:
+        # 左边是文字说明，右边是彩色像素小狗
+        for i in range(max(len(left), len(DOG_ANSI_LINES))):
+            plain, styles = left[i] if i < len(left) else ("", ())
+            text = paint(plain, *styles)
+            text += " " * max(0, 62 - text_width(plain))
+            dog = DOG_ANSI_LINES[i] if i < len(DOG_ANSI_LINES) else ""
+            print(text + "  " + dog)
+    else:
+        for plain, styles in left:
+            print(paint(plain, *styles))
+        print()
+        print(paint(DOG.strip("\n"), "bold"))
+
+    print(paint("━" * width, "cyan"))
 
 
 def fix_console_encoding():
