@@ -48,6 +48,18 @@ def read_question():
     print(paint(bottom, "cyan"))
     return text
 
+DOG = r"""
+       ___
+     _/   \_
+    /  o o  \
+   |    ^    |
+    \  \_/  /
+     \_____/
+      /   \
+     /     \
+    /_______\
+"""
+
 EXAMPLES = [
     "搜索广州天气，并告诉我数据来自哪些后端",
     "抓取 https://example.com 的正文",
@@ -77,6 +89,9 @@ def print_banner():
     print(paint("  dsh  ·  数据爬虫与清洗 Agent", "bold", "cyan"))
     print(paint("  DATA AGENT  ·  SEARCH / FETCH / EXTRACT / CLEAN", "dim"))
     print(paint(line, "cyan"))
+    print(paint(DOG.strip("\n"), "bold"))
+    print(paint("  汪！今天想抓点什么数据？", "yellow"))
+    print()
     print(f"  模型 {DEEPSEEK_MODEL}    工具 {len(TOOL_DEFINITIONS)} 个    数据目录 data/")
     print()
     print("直接输入需求，例如：")
