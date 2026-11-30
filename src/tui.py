@@ -1,5 +1,6 @@
 import asyncio
 import sys
+import time
 from pathlib import Path
 
 # 支持直接运行 python src/tui.py（这时项目根目录不在 sys.path 中）
@@ -12,14 +13,31 @@ from src.llm import LLM, LLMError
 from src.log import log_enabled, set_log_level
 from src.tools import TOOL_DEFINITIONS, tool_map
 
-BANNER = """DDDD SSSS  H H
-D D  S     H H
-D D  SSS   HHHHH
-D D    S   H H
-DDDD SSSS  H H
-dsh · 数据爬虫与清洗 Agent
-/help 查看命令，exit 退出
+BANNER = """============================================================
+  dsh · 数据爬虫与清洗 Agent
+============================================================
+直接输入需求，例如：
+  搜索广州天气，并告诉我数据来自哪些后端
+  抓取 https://example.com 的正文
+  分析 data/sample/dirty_movies.csv 的数据质量
+  清洗 data/sample/dirty_movies.csv
+
+命令：/help 帮助  /files 数据文件  /log 日志  /clear 清空上下文  exit 退出
 """
+
+HELP = """示例：
+  搜索广州天气，并告诉我数据来自哪些后端
+  抓取 https://example.com 的正文
+  提取 https://example.com 页面里的表格
+  分析 data/sample/dirty_movies.csv 的数据质量
+  清洗 data/sample/dirty_movies.csv
+
+命令：
+  /help    查看帮助
+  /files   查看 data 下的数据文件
+  /log     开启或关闭过程日志
+  /clear   清空对话上下文
+  exit     退出程序"""
 
 
 def fix_console_encoding():
@@ -60,11 +78,7 @@ async def main(show_log=True):
             print("再见")
             break
         if cmd == "/help":
-            print("直接输入需求即可，例如：")
-            print("  抓取 https://example.com 的表格并保存")
-            print("  分析 data/sample/dirty_movies.csv 的数据质量")
-            print("  清洗 data/sample/dirty_movies.csv")
-            print("命令：/help 帮助  /log 日志  /clear 清空上下文  /files 数据文件  exit 退出")
+            print(HELP)
             continue
         if cmd == "/log":
             set_log_level("off" if log_enabled() else "info")
@@ -77,15 +91,22 @@ async def main(show_log=True):
                 if not files:
                     print("  (暂无文件)")
                 for file in files:
-                    print(f"  - {file.name}")
+                    size = file.stat().st_size / 1024
+                    print(f"  - {file.name} ({size:.1f} KB)")
             continue
         if cmd == "/clear":
             messages.clear()
             print("已清空对话上下文")
             continue
 
+        print("\n" + "-" * 60)
+        started = time.time()
         try:
-            await run_agent(cmd, messages, llm, TOOL_DEFINITIONS, tool_map, max_step=8)
+            answer = await run_agent(cmd, messages, llm, TOOL_DEFINITIONS, tool_map, max_step=8)
+            if answer is not None:
+                print(f"[完成] 本轮用时 {time.time() - started:.1f} 秒")
+        except KeyboardInterrupt:
+            print("\n[已取消] 本轮请求已中断")
         except Exception as e:
             # 兜底，保证单轮出错不会让整个对话退出
             print(f"\n[错误] 本轮处理失败：{e}")
