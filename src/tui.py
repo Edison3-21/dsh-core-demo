@@ -11,7 +11,7 @@ if __package__ in (None, ""):
 
 from src.agent import run_agent
 from src.config import CLEANED_DIR, DEEPSEEK_MODEL, RAW_DIR, ROOT, SAMPLE_DIR
-from src.dog_art import DOG_ANSI_LINES
+from src.mascot_art import NEZHA_ANSI_LINES, NEZHA_PLAIN_LINES
 from src.llm import LLM, LLMError
 from src.log import log_enabled, set_log_level
 from src.tools import TOOL_DEFINITIONS, tool_map
@@ -48,18 +48,6 @@ def read_question():
     text = input()
     print(paint(bottom, "cyan"))
     return text
-
-DOG = r"""
-       ___
-     _/   \_
-    /  o o  \
-   |    ^    |
-    \  \_/  /
-     \_____/
-      /   \
-     /     \
-    /_______\
-"""
 
 EXAMPLES = [
     "搜索广州天气，并告诉我数据来自哪些后端",
@@ -111,11 +99,12 @@ def print_banner():
 
     print()
     if ANSI_ON:
-        for line in DOG_ANSI_LINES:
+        for line in NEZHA_ANSI_LINES:
             print("    " + line)
     else:
-        print(paint(DOG.strip("\n"), "bold"))
-    print(paint("  汪！今天想抓点什么数据？", "yellow"))
+        for line in NEZHA_PLAIN_LINES:
+            print("    " + line)
+    print(paint("  哪吒来也！今天想抓点什么数据？", "yellow"))
 
     print(paint("━" * width, "cyan"))
 
