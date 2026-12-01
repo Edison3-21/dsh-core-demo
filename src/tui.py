@@ -104,7 +104,6 @@ def print_banner():
     else:
         for line in NEZHA_PLAIN_LINES:
             print("    " + line)
-    print(paint("  哪吒来也！今天想抓点什么数据？", "yellow"))
 
     print(paint("━" * width, "cyan"))
 
