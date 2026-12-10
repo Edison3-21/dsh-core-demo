@@ -25,6 +25,17 @@ def parse_args():
     return args
 
 
+def write_answer_log(prompt, answer):
+    # Runner 的临时目录会被清理，所以默认写到固定的 /tmp 文件
+    path = os.environ.get("HB_LOG_PATH", "/tmp/harness_answers.jsonl")
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    record = {"time": int(time.time() * 1000), "prompt": prompt, "answer": answer}
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 def write_trace(prompt, answer):
     # Runner 在自己的临时目录启动 Agent，脚本会通过 HB_WORKDIR 把目录传进来
     workdir = os.environ.get("HB_WORKDIR") or os.getcwd()
@@ -58,6 +69,7 @@ async def main():
         print(captured.getvalue().strip() or "Agent 没有生成答案。", file=sys.stderr)
         return 1
 
+    write_answer_log(args.text, answer)
     trace_path = write_trace(args.text, answer)
     result = {"answer": answer, "outputs": [], "trace": trace_path}
 
