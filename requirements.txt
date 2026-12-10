@@ -7,3 +7,5 @@ lxml
 pandas
 openpyxl
 ddgs
+pytesseract
+pillow

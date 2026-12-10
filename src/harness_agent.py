@@ -74,6 +74,30 @@ def download_attachments(prompt):
     return saved
 
 
+def ocr_attachments(paths):
+    """识别附件图片里的文字；没装 OCR 时返回空字符串。"""
+    try:
+        import pytesseract
+        from PIL import Image
+    except ImportError:
+        return ""
+
+    texts = []
+    for path in paths:
+        try:
+            image = Image.open(path)
+            try:
+                text = pytesseract.image_to_string(image, lang="eng+chi_sim")
+            except Exception:
+                text = pytesseract.image_to_string(image, lang="eng")
+            text = " ".join(text.split())
+            if text:
+                texts.append(text)
+        except Exception as e:
+            print(f"OCR 失败：{e}", file=sys.stderr)
+    return "\n".join(texts)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--baseurl", required=True)
@@ -119,6 +143,15 @@ async def main():
     saved = download_attachments(args.text)
     if saved:
         print("附件已保存：" + "、".join(saved), file=sys.stderr)
+        ocr_text = ocr_attachments(saved)
+        if ocr_text:
+            run_prompt = args.text + "\n\n附件 OCR 文字：\n" + ocr_text
+        else:
+            run_prompt = args.text + "\n\n（附件是图片，OCR 未识别出文字；请根据题目文字给出最可能的答案。）"
+        tool_defs, tools_map, max_step = HARNESS_TOOL_DEFINITIONS, HARNESS_TOOL_MAP, 3
+    else:
+        run_prompt = args.text
+        tool_defs, tools_map, max_step = HARNESS_TOOL_DEFINITIONS, HARNESS_TOOL_MAP, 4
 
     # 平台会提供临时模型地址和凭据，不能再用项目自己的 key
     model = os.getenv("HB_MODEL", "default")
@@ -132,7 +165,7 @@ async def main():
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
         answer = await run_agent(
-            args.text, [], llm, HARNESS_TOOL_DEFINITIONS, HARNESS_TOOL_MAP, max_step=5
+            run_prompt, [], llm, tool_defs, tools_map, max_step=max_step
         )
 
     if not answer:
