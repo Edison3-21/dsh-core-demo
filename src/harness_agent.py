@@ -1,11 +1,15 @@
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import os
+import re
 import sys
 import time
+
+import requests
 
 from src.agent import run_agent
 from src.llm import LLM
@@ -18,7 +22,38 @@ HARNESS_PROMPT = """你是检索问答 Agent，负责在评测中回答事实性
 2. 需要时调用 web-search 或 web-fetch 查证，只使用工具返回的真实内容。
 3. 第一句直接给出答案，问什么答什么，不要写“需要说明”“没有单一答案”之类的铺垫。
 4. 如果题目问“最早提出者的学历/身份”，从搜索结果中选择最直接、最早提出该说法的人，只回答其学历或身份，不要列出多个候选。
-5. 答案后可以附一行来源链接，不要长篇解释。"""
+5. 如果题目把多个说法打包成一个观点并问“最早提出者”，必须先把每个子说法拆开，分别确认最早提出时间，再选时间最早的那个提出者；不要因为某个人最出名或与整句话关联最强就选他。
+6. 答案后可以附一行来源链接，不要长篇解释。"""
+
+
+def download_attachments(prompt):
+    """题目里的附件 ticket 几分钟就过期，收到题目时立刻下载到本地。"""
+    urls = re.findall(r"!\[[^\]]*\]\((https?://[^)]+)\)", prompt)
+    if not urls:
+        return []
+
+    folder = os.environ.get("HB_ATTACH_DIR", "/tmp/harness_attachments")
+    os.makedirs(folder, exist_ok=True)
+    saved = []
+    for url in urls:
+        try:
+            resp = requests.get(url, timeout=20)
+            resp.raise_for_status()
+            ctype = resp.headers.get("Content-Type", "")
+            ext = ".png" if "png" in ctype else ".jpg" if "jpeg" in ctype else ".bin"
+            name = hashlib.md5(url.encode("utf-8")).hexdigest()[:12] + ext
+            path = os.path.join(folder, name)
+            with open(path, "wb") as f:
+                f.write(resp.content)
+            saved.append(path)
+        except Exception as e:
+            print(f"附件下载失败：{e}", file=sys.stderr)
+
+    if saved:
+        manifest = os.path.join(folder, "manifest.jsonl")
+        with open(manifest, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"prompt": prompt, "files": saved}, ensure_ascii=False) + "\n")
+    return saved
 
 
 def parse_args():
@@ -62,6 +97,10 @@ def write_trace(prompt, answer):
 async def main():
     args = parse_args()
     set_log_level("off")
+
+    saved = download_attachments(args.text)
+    if saved:
+        print("附件已保存：" + "、".join(saved), file=sys.stderr)
 
     # 平台会提供临时模型地址和凭据，不能再用项目自己的 key
     model = os.getenv("HB_MODEL", "default")
