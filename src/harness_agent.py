@@ -16,6 +16,14 @@ from src.llm import LLM
 from src.log import set_log_level
 from src.tools import TOOL_DEFINITIONS, tool_map
 
+HARNESS_TOOL_DEFINITIONS = [
+    item for item in TOOL_DEFINITIONS
+    if item["function"]["name"] in ("web-search", "web-fetch")
+]
+HARNESS_TOOL_MAP = {
+    name: tool_map[name] for name in ("web-search", "web-fetch")
+}
+
 HARNESS_PROMPT = """你是检索问答 Agent，负责在评测中回答事实性问题。
 工作方式：
 1. 先判断题目问的具体信息，例如日期、数字、学历、名称。
@@ -114,7 +122,7 @@ async def main():
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
         answer = await run_agent(
-            args.text, [], llm, TOOL_DEFINITIONS, tool_map, max_step=8
+            args.text, [], llm, HARNESS_TOOL_DEFINITIONS, HARNESS_TOOL_MAP, max_step=5
         )
 
     if not answer:
