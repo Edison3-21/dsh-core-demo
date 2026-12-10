@@ -14,7 +14,24 @@ import requests
 from src.agent import run_agent
 from src.llm import LLM
 from src.log import set_log_level
-from src.tools import TOOL_DEFINITIONS, tool_map
+from src.tools import TOOL_DEFINITIONS, tool_map, web_search
+
+
+async def harness_web_search(query, backend="deepseek"):
+    # 附件题时间紧，固定走 DeepSeek，避免 DuckDuckGo 超时
+    if backend in ("", "auto", None):
+        backend = "deepseek"
+    return await web_search(query, backend=backend)
+
+
+ATTACH_TOOL_DEFINITIONS = [
+    item for item in TOOL_DEFINITIONS
+    if item["function"]["name"] in ("web-search", "web-fetch")
+]
+ATTACH_TOOL_MAP = {
+    "web-search": harness_web_search,
+    "web-fetch": tool_map["web-fetch"],
+}
 
 HARNESS_PROMPT = """你是检索问答 Agent，负责在评测中回答事实性问题。
 工作方式：
@@ -23,7 +40,8 @@ HARNESS_PROMPT = """你是检索问答 Agent，负责在评测中回答事实性
 3. 第一句直接给出答案，问什么答什么，不要写“需要说明”“没有单一答案”之类的铺垫。
 4. 如果题目问“最早提出者的学历/身份”，从搜索结果中选择最直接、最早提出该说法的人，只回答其学历或身份，不要列出多个候选。
 5. 如果题目把多个说法打包成一个观点并问“最早提出者”，必须先把每个子说法拆开，分别确认最早提出时间，再选时间最早的那个提出者；不要因为某个人最出名或与整句话关联最强就选他。
-6. 答案后可以附一行来源链接，不要长篇解释。"""
+6. 如果题目包含“附件 OCR 文字”，优先直接使用其中的任务名和线索，最多搜索一次。
+7. 答案后可以附一行来源链接，不要长篇解释。"""
 
 
 def download_attachments(prompt):
@@ -54,6 +72,30 @@ def download_attachments(prompt):
         with open(manifest, "a", encoding="utf-8") as f:
             f.write(json.dumps({"prompt": prompt, "files": saved}, ensure_ascii=False) + "\n")
     return saved
+
+
+def ocr_attachments(paths):
+    """识别附件图片里的文字；没装 OCR 时返回空字符串。"""
+    try:
+        import pytesseract
+        from PIL import Image
+    except ImportError:
+        return ""
+
+    texts = []
+    for path in paths:
+        try:
+            image = Image.open(path)
+            try:
+                text = pytesseract.image_to_string(image, lang="eng+chi_sim")
+            except Exception:
+                text = pytesseract.image_to_string(image, lang="eng")
+            text = " ".join(text.split())
+            if text:
+                texts.append(text)
+        except Exception as e:
+            print(f"OCR 失败：{e}", file=sys.stderr)
+    return "\n".join(texts)
 
 
 def parse_args():
@@ -101,6 +143,15 @@ async def main():
     saved = download_attachments(args.text)
     if saved:
         print("附件已保存：" + "、".join(saved), file=sys.stderr)
+        ocr_text = ocr_attachments(saved)
+        if ocr_text:
+            run_prompt = args.text + "\n\n附件 OCR 文字：\n" + ocr_text
+        else:
+            run_prompt = args.text + "\n\n（附件是图片，OCR 未识别出文字；请根据题目文字给出最可能的答案。）"
+        tool_defs, tools_map, max_step = ATTACH_TOOL_DEFINITIONS, ATTACH_TOOL_MAP, 3
+    else:
+        run_prompt = args.text
+        tool_defs, tools_map, max_step = TOOL_DEFINITIONS, tool_map, 8
 
     # 平台会提供临时模型地址和凭据，不能再用项目自己的 key
     model = os.getenv("HB_MODEL", "default")
@@ -114,7 +165,7 @@ async def main():
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
         answer = await run_agent(
-            args.text, [], llm, TOOL_DEFINITIONS, tool_map, max_step=8
+            run_prompt, [], llm, tool_defs, tools_map, max_step=max_step
         )
 
     if not answer:
