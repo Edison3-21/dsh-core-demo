@@ -11,10 +11,25 @@ import time
 
 import requests
 
+import src.tools as tools_module
 from src.agent import run_agent
 from src.llm import LLM
 from src.log import set_log_level
 from src.tools import TOOL_DEFINITIONS, tool_map, web_search
+
+# 评测环境里 DuckDuckGo 每次都要等超时，直接从可用后端里去掉它
+_ORIGINAL_AVAILABLE_BACKENDS = tools_module.available_backends
+
+
+def _fast_available_backends():
+    return {
+        name: func
+        for name, func in _ORIGINAL_AVAILABLE_BACKENDS().items()
+        if name != "duckduckgo"
+    }
+
+
+tools_module.available_backends = _fast_available_backends
 
 
 async def harness_web_search(query, backend="deepseek"):
