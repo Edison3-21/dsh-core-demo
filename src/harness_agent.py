@@ -14,14 +14,23 @@ import requests
 from src.agent import run_agent
 from src.llm import LLM
 from src.log import set_log_level
-from src.tools import TOOL_DEFINITIONS, tool_map
+from src.tools import TOOL_DEFINITIONS, tool_map, web_search
+
+
+async def harness_web_search(query, backend="deepseek"):
+    # 评测环境里 DuckDuckGo 经常超时，auto 会白等；默认直接走 DeepSeek
+    if backend in ("", "auto", None):
+        backend = "deepseek"
+    return await web_search(query, backend=backend)
+
 
 HARNESS_TOOL_DEFINITIONS = [
     item for item in TOOL_DEFINITIONS
     if item["function"]["name"] in ("web-search", "web-fetch")
 ]
 HARNESS_TOOL_MAP = {
-    name: tool_map[name] for name in ("web-search", "web-fetch")
+    "web-search": harness_web_search,
+    "web-fetch": tool_map["web-fetch"],
 }
 
 HARNESS_PROMPT = """你是检索问答 Agent，负责在评测中回答事实性问题。
@@ -31,7 +40,8 @@ HARNESS_PROMPT = """你是检索问答 Agent，负责在评测中回答事实性
 3. 第一句直接给出答案，问什么答什么，不要写“需要说明”“没有单一答案”之类的铺垫。
 4. 如果题目问“最早提出者的学历/身份”，从搜索结果中选择最直接、最早提出该说法的人，只回答其学历或身份，不要列出多个候选。
 5. 如果题目把多个说法打包成一个观点并问“最早提出者”，必须先把每个子说法拆开，分别确认最早提出时间，再选时间最早的那个提出者；不要因为某个人最出名或与整句话关联最强就选他。
-6. 答案后可以附一行来源链接，不要长篇解释。"""
+6. 附件是图片时，不要用 web-fetch 抓图片链接，直接根据题目文字用 web-search 搜索。
+7. 答案后可以附一行来源链接，不要长篇解释。"""
 
 
 def download_attachments(prompt):
