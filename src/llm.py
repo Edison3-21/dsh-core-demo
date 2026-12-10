@@ -23,10 +23,11 @@ class LLMError(Exception):
 
 
 class LLM:
-    def __init__(self, api_key=None, base_url=None, model=None, timeout=60.0):
+    def __init__(self, api_key=None, base_url=None, model=None, timeout=60.0, system_prompt=None):
         self.api_key = api_key or DEEPSEEK_API_KEY
         self.base_url = base_url or DEEPSEEK_BASE_URL
         self.model = model or DEEPSEEK_MODEL
+        self.system_prompt = system_prompt or SYSTEM_PROMPT
 
         if not self.api_key:
             raise LLMError("未配置 DEEPSEEK_API_KEY，请先在项目根目录的 .env 文件中填写密钥。")
@@ -41,7 +42,7 @@ class LLM:
 
     async def generate(self, messages, tools=None):
         # system 消息每次调用时临时加上，不存进 messages，避免多轮对话里重复堆积
-        full_msgs = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
+        full_msgs = [{"role": "system", "content": self.system_prompt}] + messages
         kwargs = {
             "model": self.model,
             "messages": full_msgs,

@@ -12,6 +12,14 @@ from src.llm import LLM
 from src.log import set_log_level
 from src.tools import TOOL_DEFINITIONS, tool_map
 
+HARNESS_PROMPT = """你是检索问答 Agent，负责在评测中回答事实性问题。
+工作方式：
+1. 先判断题目问的具体信息，例如日期、数字、学历、名称。
+2. 需要时调用 web-search 或 web-fetch 查证，只使用工具返回的真实内容。
+3. 第一句直接给出答案，问什么答什么，不要写“需要说明”“没有单一答案”之类的铺垫。
+4. 如果题目问“最早提出者的学历/身份”，从搜索结果中选择最直接、最早提出该说法的人，只回答其学历或身份，不要列出多个候选。
+5. 答案后可以附一行来源链接，不要长篇解释。"""
+
 
 def parse_args():
     parser = argparse.ArgumentParser(add_help=False)
@@ -57,7 +65,12 @@ async def main():
 
     # 平台会提供临时模型地址和凭据，不能再用项目自己的 key
     model = os.getenv("HB_MODEL", "default")
-    llm = LLM(api_key=args.key, base_url=args.baseurl, model=model)
+    llm = LLM(
+        api_key=args.key,
+        base_url=args.baseurl,
+        model=model,
+        system_prompt=HARNESS_PROMPT,
+    )
 
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
