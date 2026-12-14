@@ -155,19 +155,6 @@ async def main():
     args = parse_args()
     set_log_level("off")
 
-    saved = download_attachments(args.text)
-    if saved:
-        print("附件已保存：" + "、".join(saved), file=sys.stderr)
-        ocr_text = ocr_attachments(saved)
-        if ocr_text:
-            run_prompt = args.text + "\n\n附件 OCR 文字：\n" + ocr_text
-        else:
-            run_prompt = args.text + "\n\n（附件是图片，OCR 未识别出文字；请根据题目文字给出最可能的答案。）"
-        tool_defs, tools_map, max_step = ATTACH_TOOL_DEFINITIONS, ATTACH_TOOL_MAP, 3
-    else:
-        run_prompt = args.text
-        tool_defs, tools_map, max_step = TOOL_DEFINITIONS, tool_map, 8
-
     # 平台会提供临时模型地址和凭据，不能再用项目自己的 key
     model = os.getenv("HB_MODEL", "default")
     llm = LLM(
@@ -176,6 +163,36 @@ async def main():
         model=model,
         system_prompt=HARNESS_PROMPT,
     )
+
+    saved = download_attachments(args.text)
+    if saved:
+        print("附件已保存：" + "、".join(saved), file=sys.stderr)
+        ocr_text = ocr_attachments(saved)
+        vision_text = ""
+        if len(ocr_text.strip()) < 10:
+            # OCR 读不出内容时，让模型看图描述/数数
+            parts = []
+            for path in saved:
+                try:
+                    desc = await llm.describe_image(
+                        path, "请描述图片内容；如果是骰子，请数出骰子总数。只回答关键信息。"
+                    )
+                except Exception as e:
+                    print(f"图片理解失败：{e}", file=sys.stderr)
+                    desc = ""
+                if desc:
+                    parts.append(desc)
+            vision_text = "\n".join(parts)
+
+        extra = "\n".join(x for x in (ocr_text, vision_text) if x)
+        if extra:
+            run_prompt = args.text + "\n\n附件识别结果：\n" + extra
+        else:
+            run_prompt = args.text + "\n\n（附件是图片，未能识别内容；请根据题目文字给出最可能的答案。）"
+        tool_defs, tools_map, max_step = ATTACH_TOOL_DEFINITIONS, ATTACH_TOOL_MAP, 3
+    else:
+        run_prompt = args.text
+        tool_defs, tools_map, max_step = TOOL_DEFINITIONS, tool_map, 8
 
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):

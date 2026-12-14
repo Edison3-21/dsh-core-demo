@@ -40,6 +40,30 @@ class LLM:
             max_retries=1,
         )
 
+    async def describe_image(self, image_path, instruction):
+        import base64
+
+        with open(image_path, "rb") as f:
+            data = base64.b64encode(f.read()).decode("ascii")
+
+        resp = await self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": instruction},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{data}"},
+                        },
+                    ],
+                }
+            ],
+            temperature=0.2,
+        )
+        return (resp.choices[0].message.content or "").strip()
+
     async def generate(self, messages, tools=None):
         # system 消息每次调用时临时加上，不存进 messages，避免多轮对话里重复堆积
         full_msgs = [{"role": "system", "content": self.system_prompt}] + messages
