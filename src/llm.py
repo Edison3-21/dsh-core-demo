@@ -65,7 +65,12 @@ class LLM:
         except openai.BadRequestError:
             raise LLMError("请求参数有误（可能是对话太长），可以输入 /clear 清空上下文后重试。") from None
         except openai.APIStatusError as e:
-            raise LLMError(f"模型服务返回错误（HTTP {e.status_code}），请稍后重试。") from None
+            detail = ""
+            try:
+                detail = "：" + e.response.text[:200]
+            except Exception:
+                pass
+            raise LLMError(f"模型服务返回错误（HTTP {e.status_code}）{detail}，请稍后重试。") from None
         except Exception as e:
             raise LLMError(f"调用模型失败：{e}") from None
 
