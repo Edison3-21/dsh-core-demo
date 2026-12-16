@@ -177,8 +177,11 @@ async def main():
             parts = []
             for path in saved:
                 try:
-                    desc = await llm.describe_image(
-                        path, "请描述图片内容；如果是骰子，请数出骰子总数。只回答关键信息。"
+                    desc = await asyncio.wait_for(
+                        llm.describe_image(
+                            path, "请描述图片内容；如果是骰子，请数出骰子总数。只回答关键信息。"
+                        ),
+                        timeout=10,
                     )
                 except Exception as e:
                     print(f"图片理解失败：{e}", file=sys.stderr)
