@@ -232,9 +232,8 @@ async def main():
             run_prompt = args.text + "\n\n附件 OCR 文字：\n" + ocr_text
         else:
             run_prompt = args.text + "\n\n（附件是图片，OCR 未识别出文字；请根据题目文字给出最可能的答案。）"
-        tool_defs = ATTACH_TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION]
+        tool_defs = ATTACH_TOOL_DEFINITIONS
         tools_map = dict(ATTACH_TOOL_MAP)
-        tools_map["analyze-image"] = analyze_image
         max_step = 5
     else:
         run_prompt = args.text
