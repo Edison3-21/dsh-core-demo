@@ -46,6 +46,16 @@ class LLM:
         with open(image_path, "rb") as f:
             data = base64.b64encode(f.read()).decode("ascii")
 
+        lower = image_path.lower()
+        if lower.endswith((".jpg", ".jpeg")):
+            mime = "image/jpeg"
+        elif lower.endswith(".gif"):
+            mime = "image/gif"
+        elif lower.endswith(".webp"):
+            mime = "image/webp"
+        else:
+            mime = "image/png"
+
         resp = await self.client.chat.completions.create(
             model=self.model,
             messages=[
@@ -55,7 +65,7 @@ class LLM:
                         {"type": "text", "text": instruction},
                         {
                             "type": "image_url",
-                            "image_url": {"url": f"data:image/png;base64,{data}"},
+                            "image_url": {"url": f"data:{mime};base64,{data}"},
                         },
                     ],
                 }

@@ -266,15 +266,28 @@ def extract_page_content(html: str, url: str):
 
     links = []
     seen = set()
+    for img in soup.find_all("img"):
+        src = (img.get("src") or img.get("data-src") or "").strip()
+        if not src:
+            continue
+        src = urljoin(url, src)
+        if not src.startswith(("http://", "https://")) or src in seen:
+            continue
+        seen.add(src)
+        alt = (img.get("alt") or "图片").strip()[:40]
+        links.append(f"- 图片[{alt}]: {src}")
+        if len(links) >= MAX_LINKS:
+            break
+
     for a in soup.find_all("a", href=True):
+        if len(links) >= MAX_LINKS:
+            break
         href = urljoin(url, a["href"].strip())
         if not href.startswith(("http://", "https://")) or href in seen:
             continue
         seen.add(href)
         label = a.get_text(" ", strip=True)[:40] or href
         links.append(f"- {label}: {href}")
-        if len(links) >= MAX_LINKS:
-            break
 
     return title, text, links
 

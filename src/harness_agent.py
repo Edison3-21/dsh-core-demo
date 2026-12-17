@@ -48,13 +48,31 @@ ATTACH_TOOL_MAP = {
     "web-fetch": tool_map["web-fetch"],
 }
 
+ANALYZE_IMAGE_DEFINITION = {
+    "type": "function",
+    "function": {
+        "name": "analyze-image",
+        "description": "下载并分析网页中的图片（图表、折线图、表格截图、照片），回答关于图片内容的问题。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "图片完整 URL"},
+                "question": {"type": "string", "description": "要从图片中读取或回答的问题"},
+            },
+            "required": ["url", "question"],
+        },
+    },
+}
+
 HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
 工作方式：
-1. 需要时调用 web-search 或 web-fetch 查证，只使用工具返回的真实内容。
-2. 直接、简洁地回答用户问题，问什么答什么，不要铺垫，不要长篇解释。
-3. 题目指定了日期或统计口径时，按题目指定的日期或口径回答。
-4. 如果题目包含附件 OCR 文字，优先使用其中的线索。
-5. 只输出答案本身，不要附来源链接。"""
+1. 需要时调用 web-search 或 web-fetch 查证，只使用工具返回的真实内容；网页中有图表或图片时，可以调用 analyze-image 读取图片内容。
+2. 必须给出一个明确答案，不要以“无法核实/无法给出可靠答案”为由拒绝；资料不完整时，根据已有线索给出最可能的结论。
+3. 先确认题目所指的对象（平台、频道、人物、条目），不要拿同名或相似对象的数据代替。
+4. 题目指定了日期或统计口径时，按题目指定的日期或口径回答。
+5. 题目要求简短格式（如只返回日期、数字或分类）时，严格按格式只输出结果。
+6. 如果题目包含附件 OCR 文字，优先使用其中的线索。
+7. 只输出答案本身，不要附来源链接，不要长篇解释。"""
 
 
 def download_attachments(prompt):
@@ -162,6 +180,37 @@ async def main():
         system_prompt=HARNESS_PROMPT,
     )
 
+    async def analyze_image(url, question):
+        try:
+            resp = await asyncio.to_thread(
+                requests.get,
+                url,
+                timeout=20,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            resp.raise_for_status()
+            ctype = resp.headers.get("Content-Type", "")
+            if "jpeg" in ctype:
+                ext = ".jpg"
+            elif "gif" in ctype:
+                ext = ".gif"
+            elif "webp" in ctype:
+                ext = ".webp"
+            else:
+                ext = ".png"
+            folder = os.environ.get("HB_ATTACH_DIR", "/tmp/harness_attachments")
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, hashlib.md5(url.encode("utf-8")).hexdigest()[:12] + ext)
+            with open(path, "wb") as f:
+                f.write(resp.content)
+            desc = await asyncio.wait_for(
+                llm.describe_image(path, f"请分析图片并回答问题：{question}"),
+                timeout=15,
+            )
+            return desc or "图片分析没有返回结果。"
+        except Exception as e:
+            return f"图片分析失败：{e}"
+
     saved = download_attachments(args.text)
     if saved:
         print("附件已保存：" + "、".join(saved), file=sys.stderr)
@@ -190,10 +239,16 @@ async def main():
             run_prompt = args.text + "\n\n附件识别结果：\n" + extra
         else:
             run_prompt = args.text + "\n\n（附件是图片，未能识别内容；请根据题目文字给出最可能的答案。）"
-        tool_defs, tools_map, max_step = ATTACH_TOOL_DEFINITIONS, ATTACH_TOOL_MAP, 3
+        tool_defs = ATTACH_TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION]
+        tools_map = dict(ATTACH_TOOL_MAP)
+        tools_map["analyze-image"] = analyze_image
+        max_step = 5
     else:
         run_prompt = args.text
-        tool_defs, tools_map, max_step = TOOL_DEFINITIONS, tool_map, 8
+        tool_defs = TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION]
+        tools_map = dict(tool_map)
+        tools_map["analyze-image"] = analyze_image
+        max_step = 8
 
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
