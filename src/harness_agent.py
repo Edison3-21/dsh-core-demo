@@ -31,6 +31,8 @@ def _fast_available_backends():
 
 tools_module.available_backends = _fast_available_backends
 
+_VISION_FAILED = False
+
 
 async def harness_web_search(query, backend="deepseek"):
     # 附件题时间紧，固定走 DeepSeek，避免 DuckDuckGo 超时
@@ -271,6 +273,9 @@ async def main():
     )
 
     async def analyze_image(url, question):
+        global _VISION_FAILED
+        if _VISION_FAILED:
+            return "图片分析不可用，请改用 web-search 或 OCR。"
         try:
             resp = await asyncio.to_thread(
                 requests.get,
@@ -301,6 +306,7 @@ async def main():
                     timeout=20,
                 )
             except Exception as e:
+                _VISION_FAILED = True
                 print(f"图片理解失败：{e}", file=sys.stderr)
             parts = []
             if ocr_text:
@@ -309,6 +315,7 @@ async def main():
                 parts.append("视觉分析：" + vision_text)
             return "\n".join(parts) or "图片分析没有返回结果。"
         except Exception as e:
+            _VISION_FAILED = True
             return f"图片分析失败：{e}"
 
     saved = download_attachments(args.text)
@@ -319,10 +326,8 @@ async def main():
             run_prompt = args.text + "\n\n附件 OCR 文字：\n" + ocr_text
         else:
             run_prompt = args.text + "\n\n（附件是图片，OCR 未识别出文字；请根据题目文字给出最可能的答案。）"
-        tool_defs = ATTACH_TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION, BROWSER_FETCH_DEFINITION]
+        tool_defs = ATTACH_TOOL_DEFINITIONS
         tools_map = dict(ATTACH_TOOL_MAP)
-        tools_map["analyze-image"] = analyze_image
-        tools_map["browser-fetch"] = browser_fetch
         max_step = 5
     else:
         run_prompt = args.text
