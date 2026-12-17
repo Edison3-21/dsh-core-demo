@@ -228,30 +228,10 @@ async def main():
     if saved:
         print("附件已保存：" + "、".join(saved), file=sys.stderr)
         ocr_text = ocr_attachments(saved)
-        vision_text = ""
-        if len(ocr_text.strip()) < 10:
-            # OCR 读不出内容时，让模型看图描述/数数
-            parts = []
-            for path in saved:
-                try:
-                    desc = await asyncio.wait_for(
-                        llm.describe_image(
-                            path, "请描述图片内容，只回答关键信息。"
-                        ),
-                        timeout=10,
-                    )
-                except Exception as e:
-                    print(f"图片理解失败：{e}", file=sys.stderr)
-                    desc = ""
-                if desc:
-                    parts.append(desc)
-            vision_text = "\n".join(parts)
-
-        extra = "\n".join(x for x in (ocr_text, vision_text) if x)
-        if extra:
-            run_prompt = args.text + "\n\n附件识别结果：\n" + extra
+        if ocr_text:
+            run_prompt = args.text + "\n\n附件 OCR 文字：\n" + ocr_text
         else:
-            run_prompt = args.text + "\n\n（附件是图片，未能识别内容；请根据题目文字给出最可能的答案。）"
+            run_prompt = args.text + "\n\n（附件是图片，OCR 未识别出文字；请根据题目文字给出最可能的答案。）"
         tool_defs = ATTACH_TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION]
         tools_map = dict(ATTACH_TOOL_MAP)
         tools_map["analyze-image"] = analyze_image
