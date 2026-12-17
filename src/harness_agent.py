@@ -52,7 +52,7 @@ ANALYZE_IMAGE_DEFINITION = {
     "type": "function",
     "function": {
         "name": "analyze-image",
-        "description": "下载并分析网页中的图片（图表、折线图、表格截图、照片），回答关于图片内容的问题。",
+        "description": "下载并识别网页图片中的文字（榜单截图、表格截图等），返回 OCR 文字，不调用视觉模型。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -207,20 +207,9 @@ async def main():
             with open(path, "wb") as f:
                 f.write(resp.content)
             ocr_text = ocr_attachments([path])
-            vision_text = ""
-            try:
-                vision_text = await asyncio.wait_for(
-                    llm.describe_image(path, f"请分析图片并回答问题：{question}"),
-                    timeout=20,
-                )
-            except Exception as e:
-                print(f"图片理解失败：{e}", file=sys.stderr)
-            parts = []
             if ocr_text:
-                parts.append("OCR识别文字：" + ocr_text)
-            if vision_text:
-                parts.append("视觉分析：" + vision_text)
-            return "\n".join(parts) or "图片分析没有返回结果。"
+                return "OCR识别文字：" + ocr_text
+            return "图片中没有识别出文字，请改用 web-search 或 web-fetch。"
         except Exception as e:
             return f"图片分析失败：{e}"
 
