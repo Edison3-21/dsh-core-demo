@@ -31,6 +31,8 @@ def _fast_available_backends():
 
 tools_module.available_backends = _fast_available_backends
 
+_VISION_FAILED = False
+
 
 async def harness_web_search(query, backend="deepseek"):
     # 附件题时间紧，固定走 DeepSeek，避免 DuckDuckGo 超时
@@ -75,7 +77,8 @@ HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
 7. 题目指定了日期或统计口径时，按题目指定的日期或口径回答。
 8. 题目要求简短格式（如只返回日期、数字或分类）时，严格按格式只输出结果。
 9. 如果题目包含附件 OCR 文字，优先使用其中的线索。
-10. 只输出答案本身，不要附来源链接，不要长篇解释。"""
+10. analyze-image 每题最多调用一次；如果失败或超时，立即改用 web-search，不要重复调用同一图片。
+11. 只输出答案本身，不要附来源链接，不要长篇解释。"""
 
 
 def download_attachments(prompt):
@@ -184,6 +187,9 @@ async def main():
     )
 
     async def analyze_image(url, question):
+        global _VISION_FAILED
+        if _VISION_FAILED:
+            return "图片分析不可用，请改用 web-search 或 OCR。"
         try:
             resp = await asyncio.to_thread(
                 requests.get,
@@ -211,9 +217,10 @@ async def main():
             try:
                 vision_text = await asyncio.wait_for(
                     llm.describe_image(path, f"请分析图片并回答问题：{question}"),
-                    timeout=20,
+                    timeout=10,
                 )
             except Exception as e:
+                _VISION_FAILED = True
                 print(f"图片理解失败：{e}", file=sys.stderr)
             parts = []
             if ocr_text:
@@ -222,6 +229,7 @@ async def main():
                 parts.append("视觉分析：" + vision_text)
             return "\n".join(parts) or "图片分析没有返回结果。"
         except Exception as e:
+            _VISION_FAILED = True
             return f"图片分析失败：{e}"
 
     saved = download_attachments(args.text)
@@ -240,7 +248,7 @@ async def main():
         tool_defs = TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION]
         tools_map = dict(tool_map)
         tools_map["analyze-image"] = analyze_image
-        max_step = 10
+        max_step = 8
 
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
