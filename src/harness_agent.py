@@ -69,10 +69,13 @@ HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
 1. 需要时调用 web-search 或 web-fetch 查证，只使用工具返回的真实内容；网页中有图表或图片时，可以调用 analyze-image 读取图片内容。
 2. 必须给出一个明确答案，不要以“无法核实/无法给出可靠答案”为由拒绝；资料不完整时，根据已有线索给出最可能的结论。
 3. 先确认题目所指的对象（平台、频道、人物、条目），不要拿同名或相似对象的数据代替。
-4. 题目指定了日期或统计口径时，按题目指定的日期或口径回答。
-5. 题目要求简短格式（如只返回日期、数字或分类）时，严格按格式只输出结果。
-6. 如果题目包含附件 OCR 文字，优先使用其中的线索。
-7. 只输出答案本身，不要附来源链接，不要长篇解释。"""
+4. 判断某个账号“获赞最高的回答”涉及什么领域时，必须查看那条最高赞回答的具体标题或内容，不能根据账号名称、认证或简介推断。
+5. 年龄、所在地等个人信息优先使用本人主页的公开标注，不要用第三方抓取或过时资料。
+6. 题目涉及网页里的榜单截图、长图、图表时，必须先用 web-fetch 找到图片链接，再调用 analyze-image 读取；不要凭文字或常识猜测。
+7. 题目指定了日期或统计口径时，按题目指定的日期或口径回答。
+8. 题目要求简短格式（如只返回日期、数字或分类）时，严格按格式只输出结果。
+9. 如果题目包含附件 OCR 文字，优先使用其中的线索。
+10. 只输出答案本身，不要附来源链接，不要长篇解释。"""
 
 
 def download_attachments(prompt):
@@ -203,11 +206,21 @@ async def main():
             path = os.path.join(folder, hashlib.md5(url.encode("utf-8")).hexdigest()[:12] + ext)
             with open(path, "wb") as f:
                 f.write(resp.content)
-            desc = await asyncio.wait_for(
-                llm.describe_image(path, f"请分析图片并回答问题：{question}"),
-                timeout=15,
-            )
-            return desc or "图片分析没有返回结果。"
+            ocr_text = ocr_attachments([path])
+            vision_text = ""
+            try:
+                vision_text = await asyncio.wait_for(
+                    llm.describe_image(path, f"请分析图片并回答问题：{question}"),
+                    timeout=20,
+                )
+            except Exception as e:
+                print(f"图片理解失败：{e}", file=sys.stderr)
+            parts = []
+            if ocr_text:
+                parts.append("OCR识别文字：" + ocr_text)
+            if vision_text:
+                parts.append("视觉分析：" + vision_text)
+            return "\n".join(parts) or "图片分析没有返回结果。"
         except Exception as e:
             return f"图片分析失败：{e}"
 
@@ -248,7 +261,7 @@ async def main():
         tool_defs = TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION]
         tools_map = dict(tool_map)
         tools_map["analyze-image"] = analyze_image
-        max_step = 8
+        max_step = 10
 
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
