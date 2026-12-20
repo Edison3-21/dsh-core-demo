@@ -9,3 +9,4 @@ openpyxl
 ddgs
 pytesseract
 pillow
+pypdf

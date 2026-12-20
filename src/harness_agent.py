@@ -169,16 +169,18 @@ async def browser_fetch(url):
 
     try:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(
+            profile_dir = os.environ.get("HB_BROWSER_DIR", "/root/.cache/dsh-browser-profile")
+            os.makedirs(profile_dir, exist_ok=True)
+            context = await p.chromium.launch_persistent_context(
+                user_data_dir=profile_dir,
                 headless=True,
                 args=["--no-sandbox", "--disable-dev-shm-usage"],
+                user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                viewport={"width": 1280, "height": 900},
+                locale="zh-CN",
             )
             try:
-                page = await browser.new_page(
-                    user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    viewport={"width": 1280, "height": 900},
-                    locale="zh-CN",
-                )
+                page = context.pages[0] if context.pages else await context.new_page()
                 await page.goto(url, wait_until="domcontentloaded", timeout=20000)
                 await page.wait_for_timeout(2000)
                 await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
@@ -199,7 +201,7 @@ async def browser_fetch(url):
                     "els => els.map(e => ({src: e.currentSrc || e.src || e.getAttribute('data-src') || '', alt: e.alt || ''}))",
                 )
             finally:
-                await browser.close()
+                await context.close()
 
             field_lines = []
             seen_fields = set()
@@ -247,6 +249,27 @@ async def browser_fetch(url):
             return "\n".join(lines)
     except Exception as e:
         return f"浏览器抓取失败：{e}"
+
+
+async def pre_search(question):
+    """回答前先抓题面 URL 并检索一次，给模型提供基础证据。"""
+    parts = []
+    urls = re.findall(r"https?://[^\s)）]+", question)
+    for url in urls[:2]:
+        try:
+            text = await tools_module.fetch_page(url)
+            parts.append(f"预抓取 {url}：\n{text[:1500]}")
+        except Exception as e:
+            parts.append(f"预抓取 {url} 失败：{e}")
+
+    query = question.strip()[:120]
+    if query:
+        try:
+            result = await harness_web_search(query, backend="deepseek")
+            parts.append(f"预搜索：{query}\n{result[:2500]}")
+        except Exception as e:
+            parts.append(f"预搜索失败：{e}")
+    return "\n\n".join(parts)
 
 
 def parse_args():
@@ -360,6 +383,12 @@ async def main():
             tool_defs, tools_map, max_step = [], {}, 1
     else:
         run_prompt = args.text
+        try:
+            evidence = await pre_search(args.text)
+            if evidence:
+                run_prompt += "\n\n预检索结果（仅作参考，请核对）：\n" + evidence
+        except Exception as e:
+            print(f"预检索失败：{e}", file=sys.stderr)
         tool_defs = TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION, BROWSER_FETCH_DEFINITION]
         tools_map = dict(tool_map)
         tools_map["analyze-image"] = analyze_image

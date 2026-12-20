@@ -299,6 +299,22 @@ def fetch_url(url: str):
     return resp
 
 
+def extract_pdf_text(data: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return "PDF 解析不可用：请安装 pypdf。"
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        pages = [(page.extract_text() or "") for page in reader.pages[:10]]
+        text = "\n".join(pages).strip()
+        if not text:
+            return "PDF 中没有提取到文本。"
+        return text[:MAX_PAGE_CHARS] + ("\n...[PDF 内容过长已截断]" if len(text) > MAX_PAGE_CHARS else "")
+    except Exception as e:
+        return f"PDF 解析失败：{e}"
+
+
 async def fetch_page(url: str) -> str:
     url = (url or "").strip()
     if not url.startswith(("http://", "https://")):
@@ -310,6 +326,11 @@ async def fetch_page(url: str) -> str:
         return "抓取失败：请求超时，请稍后重试或换一个网址。"
     except requests.exceptions.RequestException as e:
         return f"抓取失败：{str(e)[:150]}，请检查网址是否可访问。"
+
+    content_type = resp.headers.get("Content-Type", "").lower()
+    if "pdf" in content_type or url.lower().split("?")[0].endswith(".pdf"):
+        text = await asyncio.to_thread(extract_pdf_text, resp.content)
+        return f"PDF：{resp.url or url}\n\n{text}"
 
     title, text, links = extract_page_content(resp.text, resp.url or url)
     if not text:
