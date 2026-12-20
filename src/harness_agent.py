@@ -32,6 +32,7 @@ def _fast_available_backends():
 tools_module.available_backends = _fast_available_backends
 
 _VISION_FAILED = False
+_BROWSER_CALLS = 0
 
 
 async def harness_web_search(query, backend="deepseek"):
@@ -66,9 +67,24 @@ ANALYZE_IMAGE_DEFINITION = {
     },
 }
 
+BROWSER_FETCH_DEFINITION = {
+    "type": "function",
+    "function": {
+        "name": "browser-fetch",
+        "description": "用无头浏览器打开需要 JavaScript 渲染的页面（抖音、知乎、微博等），返回渲染后的正文和图片链接。每题最多调用一次。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "完整网址，必须以 http:// 或 https:// 开头"}
+            },
+            "required": ["url"],
+        },
+    },
+}
+
 HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
 工作方式：
-1. 需要时调用 web-search 或 web-fetch 查证，只使用工具返回的真实内容；网页中有图表或图片时，可以调用 analyze-image 读取图片内容。
+1. 需要时调用 web-search 或 web-fetch 查证，只使用工具返回的真实内容；网页中有图表或图片时，可以调用 analyze-image 读取图片内容；抖音、知乎、微博等需要 JavaScript 渲染的页面可以调用 browser-fetch。
 2. 必须给出一个明确答案，不要以“无法核实/无法给出可靠答案”为由拒绝；资料不完整时，根据已有线索给出最可能的结论。
 3. 先确认题目所指的对象（平台、频道、人物、条目），不要拿同名或相似对象的数据代替。
 4. 判断某个账号“获赞最高的回答”涉及什么领域时，必须查看那条最高赞回答的具体标题或内容，不能根据账号名称、认证或简介推断。
@@ -78,7 +94,8 @@ HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
 8. 题目要求简短格式（如只返回日期、数字或分类）时，严格按格式只输出结果。
 9. 如果题目包含附件 OCR 文字，优先使用其中的线索。
 10. analyze-image 每题最多调用一次；如果失败或超时，立即改用 web-search，不要重复调用同一图片。
-11. 只输出答案本身，不要附来源链接，不要长篇解释。"""
+11. browser-fetch 每题最多调用一次；如果打开失败或连接被重置，立即改用 web-search，不要重复调用同一页面。
+12. 只输出答案本身，不要附来源链接，不要长篇解释。"""
 
 
 def download_attachments(prompt):
@@ -133,6 +150,67 @@ def ocr_attachments(paths):
         except Exception as e:
             print(f"OCR 失败：{e}", file=sys.stderr)
     return "\n".join(texts)
+
+
+async def browser_fetch(url):
+    global _BROWSER_CALLS
+    if _BROWSER_CALLS >= 1:
+        return "浏览器抓取次数已达上限，请直接用 web-search 结果回答。"
+    url = (url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return "抓取失败：URL 必须以 http:// 或 https:// 开头。"
+    _BROWSER_CALLS += 1
+
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        return "浏览器抓取不可用：请先安装 playwright。"
+
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            try:
+                page = await browser.new_page(
+                    user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    viewport={"width": 1280, "height": 900},
+                    locale="zh-CN",
+                )
+                await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                await page.wait_for_timeout(2000)
+                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                await page.wait_for_timeout(1000)
+                title = await page.title()
+                text = await page.inner_text("body")
+                text = re.sub(r"\n{2,}", "\n", text).strip()
+                if len(text) > 4000:
+                    text = text[:4000] + "\n...[正文过长已截断]"
+                imgs = await page.eval_on_selector_all(
+                    "img",
+                    "els => els.map(e => ({src: e.currentSrc || e.src || e.getAttribute('data-src') || '', alt: e.alt || ''}))",
+                )
+            finally:
+                await browser.close()
+
+            lines = [f"标题：{title or '(无标题)'}", f"URL：{url}", "", "渲染后正文：", text or "(无正文)"]
+            image_lines = []
+            seen = set()
+            for item in imgs:
+                src = (item.get("src") or "").strip()
+                if not src.startswith(("http://", "https://")) or src in seen:
+                    continue
+                seen.add(src)
+                alt = (item.get("alt") or "图片").strip()[:40]
+                image_lines.append(f"- 图片[{alt}]: {src}")
+                if len(image_lines) >= 15:
+                    break
+            if image_lines:
+                lines += ["", "图片链接："] + image_lines
+            return "\n".join(lines)
+    except Exception as e:
+        return f"浏览器抓取失败：{e}"
 
 
 def parse_args():
@@ -245,9 +323,10 @@ async def main():
         max_step = 5
     else:
         run_prompt = args.text
-        tool_defs = TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION]
+        tool_defs = TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION, BROWSER_FETCH_DEFINITION]
         tools_map = dict(tool_map)
         tools_map["analyze-image"] = analyze_image
+        tools_map["browser-fetch"] = browser_fetch
         max_step = 8
 
     captured = io.StringIO()
