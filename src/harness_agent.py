@@ -95,7 +95,8 @@ HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
 9. 如果题目包含附件 OCR 文字，优先使用其中的线索。
 10. analyze-image 每题最多调用一次；如果失败或超时，立即改用 web-search，不要重复调用同一图片。
 11. browser-fetch 每题最多调用一次；如果打开失败或连接被重置，立即改用 web-search，不要重复调用同一页面。
-12. 只输出答案本身，不要附来源链接，不要长篇解释。"""
+12. 如果 browser-fetch 返回登录/验证墙，立即改用 web-search 搜索 site:zhihu.com 或 site:douyin.com 的公开摘要，不要重复尝试。
+13. 只输出答案本身，不要附来源链接，不要长篇解释。"""
 
 
 def download_attachments(prompt):
@@ -193,6 +194,10 @@ async def browser_fetch(url):
                 )
             finally:
                 await browser.close()
+
+            blocked_marks = ["安全验证", "登录知乎", "请您登录", "登录后查看", "验证码", "captcha", "账号登录"]
+            if any(mark in text for mark in blocked_marks):
+                return f"页面被登录/验证墙拦截（{title}），请改用 web-search 搜索 site:zhihu.com 或 site:douyin.com 的公开摘要。"
 
             lines = [f"标题：{title or '(无标题)'}", f"URL：{url}", "", "渲染后正文：", text or "(无正文)"]
             image_lines = []
