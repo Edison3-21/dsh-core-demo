@@ -62,10 +62,13 @@ def load_cookie_file():
         same_site = item.get("sameSite", "Lax")
         if same_site not in ("Strict", "Lax", "None"):
             same_site = "Lax"
+        domain = item.get("domain") or ".weibo.cn"
+        if "weibo" in domain:
+            domain = ".weibo.cn"
         cookie = {
             "name": str(name),
             "value": str(value),
-            "domain": item.get("domain") or ".weibo.cn",
+            "domain": domain,
             "path": item.get("path") or "/",
             "httpOnly": bool(item.get("httpOnly", False)),
             "secure": bool(item.get("secure", True)),
