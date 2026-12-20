@@ -188,6 +188,12 @@ async def browser_fetch(url):
                 text = re.sub(r"\n{2,}", "\n", text).strip()
                 if len(text) > 4000:
                     text = text[:4000] + "\n...[正文过长已截断]"
+                html = await page.content()
+                meta_desc = ""
+                try:
+                    meta_desc = await page.eval_on_selector('meta[name="description"]', "e => e.content") or ""
+                except Exception:
+                    pass
                 imgs = await page.eval_on_selector_all(
                     "img",
                     "els => els.map(e => ({src: e.currentSrc || e.src || e.getAttribute('data-src') || '', alt: e.alt || ''}))",
@@ -195,11 +201,36 @@ async def browser_fetch(url):
             finally:
                 await browser.close()
 
+            field_lines = []
+            seen_fields = set()
+            for key in ("age", "province", "city", "ip_location", "location", "nickname"):
+                for match in re.finditer(rf'"{key}"\s*:\s*"?([^",}}]+)', html):
+                    value = match.group(1).strip()
+                    if not value or len(value) > 80:
+                        continue
+                    line = f"{key}: {value}"
+                    if line in seen_fields:
+                        continue
+                    seen_fields.add(line)
+                    field_lines.append(line)
+                    if len(field_lines) >= 20:
+                        break
+                if len(field_lines) >= 20:
+                    break
+
             blocked_marks = ["安全验证", "登录知乎", "请您登录", "登录后查看", "验证码", "captcha", "账号登录"]
-            if any(mark in text for mark in blocked_marks):
+            blocked = any(mark in text for mark in blocked_marks)
+            if blocked and not field_lines and not meta_desc:
                 return f"页面被登录/验证墙拦截（{title}），请改用 web-search 搜索 site:zhihu.com 或 site:douyin.com 的公开摘要。"
 
-            lines = [f"标题：{title or '(无标题)'}", f"URL：{url}", "", "渲染后正文：", text or "(无正文)"]
+            lines = [f"标题：{title or '(无标题)'}", f"URL：{url}"]
+            if meta_desc:
+                lines += ["页面描述：" + meta_desc]
+            if field_lines:
+                lines += ["页面源码字段："] + field_lines
+            if blocked:
+                lines += ["（页面被登录墙拦截，以上为源码中公开字段）"]
+            lines += ["", "渲染后正文：", text or "(无正文)"]
             image_lines = []
             seen = set()
             for item in imgs:
