@@ -35,6 +35,52 @@ _VISION_FAILED = False
 _BROWSER_CALLS = 0
 
 
+def load_cookie_file():
+    """读取浏览器插件导出的 cookie JSON，供微博等站点保持登录态。"""
+    path = os.environ.get("HB_WEIBO_COOKIES", "/root/.cache/weibo_cookies.json")
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as e:
+        print(f"读取 cookie 文件失败：{e}", file=sys.stderr)
+        return []
+    if isinstance(raw, dict):
+        raw = raw.get("cookies", [])
+    if not isinstance(raw, list):
+        return []
+
+    cookies = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        value = item.get("value")
+        if not name or not value:
+            continue
+        same_site = item.get("sameSite", "Lax")
+        if same_site not in ("Strict", "Lax", "None"):
+            same_site = "Lax"
+        cookie = {
+            "name": str(name),
+            "value": str(value),
+            "domain": item.get("domain") or ".weibo.cn",
+            "path": item.get("path") or "/",
+            "httpOnly": bool(item.get("httpOnly", False)),
+            "secure": bool(item.get("secure", True)),
+            "sameSite": same_site,
+        }
+        expires = item.get("expires", item.get("expirationDate"))
+        if expires:
+            try:
+                cookie["expires"] = float(expires)
+            except Exception:
+                pass
+        cookies.append(cookie)
+    return cookies
+
+
 async def harness_web_search(query, backend="deepseek"):
     # 附件题时间紧，固定走 DeepSeek，避免 DuckDuckGo 超时
     if backend in ("", "auto", None):
@@ -197,6 +243,12 @@ async def browser_fetch(url):
                 viewport={"width": 1280, "height": 900},
                 locale="zh-CN",
             )
+            cookies = load_cookie_file()
+            if cookies:
+                try:
+                    await context.add_cookies(cookies)
+                except Exception as e:
+                    print(f"加载 cookie 失败：{e}", file=sys.stderr)
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
                 await page.goto(url, wait_until="domcontentloaded", timeout=20000)
@@ -337,6 +389,12 @@ async def weibo_find_post(user, keyword, max_pages=60):
                 viewport={"width": 390, "height": 844},
                 locale="zh-CN",
             )
+            cookies = load_cookie_file()
+            if cookies:
+                try:
+                    await context.add_cookies(cookies)
+                except Exception as e:
+                    print(f"加载 cookie 失败：{e}", file=sys.stderr)
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
 
