@@ -82,6 +82,23 @@ BROWSER_FETCH_DEFINITION = {
     },
 }
 
+WEIBO_FIND_POST_DEFINITION = {
+    "type": "function",
+    "function": {
+        "name": "weibo-find-post",
+        "description": "按博主昵称和关键词翻微博时间线，返回匹配帖子的正文、发布时间和图片链接。适合搜索索引找不到的微博榜单/互动榜帖。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "user": {"type": "string", "description": "微博博主昵称，例如 BILE比乐宠食"},
+                "keyword": {"type": "string", "description": "帖子正文关键词，例如 9月互动"},
+                "max_pages": {"type": "integer", "description": "最多翻多少页，默认 10"},
+            },
+            "required": ["user", "keyword"],
+        },
+    },
+}
+
 HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
 工作方式：
 1. 需要时调用 web-search 或 web-fetch 查证，只使用工具返回的真实内容；网页中有图表或图片时，可以调用 analyze-image 读取图片内容；抖音、知乎、微博等需要 JavaScript 渲染的页面可以调用 browser-fetch。
@@ -95,7 +112,7 @@ HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
 9. 如果题目包含附件 OCR 文字，优先使用其中的线索。
 10. analyze-image 每题最多调用一次；如果失败或超时，立即改用 web-search，不要重复调用同一图片。
 11. browser-fetch 每题最多调用两次；如果打开失败或连接被重置，立即改用 web-search，不要重复调用同一页面。
-12. 微博榜单/互动榜题：用 browser-fetch 打开 https://m.weibo.cn/search?containerid=100103type%3D1%26q%3D<关键词> 搜索“博主名 月份 互动榜”，从页面链接找到对应帖子，再 browser-fetch 打开帖子，最后用 analyze-image 读取榜单图片。
+12. 微博榜单/互动榜题：用 weibo-find-post(user="博主昵称", keyword="月份+互动") 翻时间线找到帖子和图片链接，再用 analyze-image 读取榜单图片；如果解析不到 UID，可用 browser-fetch 打开帖子页找到 profile/<uid> 后把数字 UID 传给 user。
 13. 如果 browser-fetch 返回登录/验证墙，立即改用 web-search 搜索 site:zhihu.com 或 site:douyin.com 的公开摘要，不要重复尝试。
 14. 只输出答案本身，不要附来源链接，不要长篇解释。"""
 
@@ -293,6 +310,115 @@ async def pre_search(question):
     return "\n\n".join(parts)
 
 
+async def weibo_find_post(user, keyword, max_pages=10):
+    """按博主昵称和关键词翻微博时间线，返回匹配帖子正文和图片链接。"""
+    try:
+        from playwright.async_api import async_playwright
+        from urllib.parse import quote
+    except ImportError:
+        return "微博检索不可用：缺少 playwright。"
+
+    profile_dir = os.environ.get("HB_BROWSER_DIR", "/root/.cache/dsh-browser-profile")
+    os.makedirs(profile_dir, exist_ok=True)
+    try:
+        max_pages = max(1, min(int(max_pages or 10), 20))
+    except Exception:
+        max_pages = 10
+
+    results = []
+    uid = str(user) if str(user).isdigit() else None
+    try:
+        async with async_playwright() as p:
+            context = await p.chromium.launch_persistent_context(
+                user_data_dir=profile_dir,
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+                user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
+                viewport={"width": 390, "height": 844},
+                locale="zh-CN",
+            )
+            try:
+                page = context.pages[0] if context.pages else await context.new_page()
+
+                if not uid:
+                    api = "https://m.weibo.cn/api/container/getIndex?containerid=100103type%3D3%26q%3D" + quote(str(user))
+                    await page.goto(api, wait_until="domcontentloaded", timeout=20000)
+                    await page.wait_for_timeout(1000)
+                    try:
+                        data = json.loads(await page.inner_text("body"))
+                    except Exception:
+                        data = {}
+
+                    def find_user(obj):
+                        if isinstance(obj, dict):
+                            if obj.get("screen_name") and str(obj.get("screen_name")) == str(user):
+                                return obj.get("id") or obj.get("idstr")
+                            for value in obj.values():
+                                found = find_user(value)
+                                if found:
+                                    return found
+                        elif isinstance(obj, list):
+                            for value in obj:
+                                found = find_user(value)
+                                if found:
+                                    return found
+                        return None
+
+                    uid = find_user(data)
+
+                if not uid:
+                    return f"未找到微博博主：{user}"
+
+                for page_num in range(1, max_pages + 1):
+                    api = (
+                        f"https://m.weibo.cn/api/container/getIndex?type=uid&value={uid}"
+                        f"&containerid=107603{uid}&page={page_num}"
+                    )
+                    await page.goto(api, wait_until="domcontentloaded", timeout=20000)
+                    await page.wait_for_timeout(800)
+                    try:
+                        data = json.loads(await page.inner_text("body"))
+                    except Exception:
+                        break
+                    cards = data.get("data", {}).get("cards", [])
+                    if not cards:
+                        break
+                    for card in cards:
+                        mblog = card.get("mblog") or {}
+                        raw_text = mblog.get("text") or ""
+                        plain = re.sub(r"<[^>]+>", "", raw_text)
+                        if keyword and keyword not in plain:
+                            continue
+                        pics = []
+                        for pic in mblog.get("pics") or []:
+                            large = pic.get("large") or pic.get("original") or {}
+                            url = large.get("url") or pic.get("url")
+                            if url:
+                                pics.append(url)
+                        results.append({
+                            "id": mblog.get("id"),
+                            "created_at": mblog.get("created_at"),
+                            "text": plain[:600],
+                            "pics": pics,
+                        })
+                    if results:
+                        break
+            finally:
+                await context.close()
+    except Exception as e:
+        return f"微博时间线抓取失败：{e}"
+
+    if not results:
+        return f"翻到第 {max_pages} 页，没有找到包含「{keyword}」的微博。"
+
+    lines = []
+    for item in results[:3]:
+        lines.append(f"帖子 {item['id']}（{item['created_at']}）：\n{item['text']}")
+        if item["pics"]:
+            lines.append("图片链接：\n" + "\n".join(f"- {url}" for url in item["pics"]))
+    return "\n\n".join(lines)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--baseurl", required=True)
@@ -410,10 +536,15 @@ async def main():
                 run_prompt += "\n\n预检索结果（仅作参考，请核对）：\n" + evidence
         except Exception as e:
             print(f"预检索失败：{e}", file=sys.stderr)
-        tool_defs = TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION, BROWSER_FETCH_DEFINITION]
+        tool_defs = TOOL_DEFINITIONS + [
+            ANALYZE_IMAGE_DEFINITION,
+            BROWSER_FETCH_DEFINITION,
+            WEIBO_FIND_POST_DEFINITION,
+        ]
         tools_map = dict(tool_map)
         tools_map["analyze-image"] = analyze_image
         tools_map["browser-fetch"] = browser_fetch
+        tools_map["weibo-find-post"] = weibo_find_post
         max_step = 8
 
     captured = io.StringIO()
