@@ -352,11 +352,12 @@ async def main():
         ocr_text = ocr_attachments(saved)
         if ocr_text:
             run_prompt = args.text + "\n\n附件 OCR 文字：\n" + ocr_text
+            tool_defs = ATTACH_TOOL_DEFINITIONS
+            tools_map = dict(ATTACH_TOOL_MAP)
+            max_step = 5
         else:
-            run_prompt = args.text + "\n\n（附件是图片，OCR 未识别出文字；请根据题目文字给出最可能的答案。）"
-        tool_defs = ATTACH_TOOL_DEFINITIONS
-        tools_map = dict(ATTACH_TOOL_MAP)
-        max_step = 5
+            run_prompt = args.text + "\n\n（附件是图片，OCR 未识别出文字；请根据题目文字直接给出最可能的答案，不要调用工具。）"
+            tool_defs, tools_map, max_step = [], {}, 1
     else:
         run_prompt = args.text
         tool_defs = TOOL_DEFINITIONS + [ANALYZE_IMAGE_DEFINITION, BROWSER_FETCH_DEFINITION]
