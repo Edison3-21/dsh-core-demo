@@ -376,9 +376,12 @@ async def weibo_find_post(user, keyword, max_pages=60):
                     )
                     await page.goto(api, wait_until="domcontentloaded", timeout=20000)
                     await page.wait_for_timeout(800)
+                    body = await page.inner_text("body")
                     try:
-                        data = json.loads(await page.inner_text("body"))
+                        data = json.loads(body)
                     except Exception:
+                        if "登录" in body and ("注册" in body or "验证" in body):
+                            return "微博时间线第 2 页起需要登录，未登录只能查看最近一页，无法翻到更早的帖子；请改用 web-search 或提供登录 cookie。"
                         break
                     cards = data.get("data", {}).get("cards", [])
                     if not cards:
