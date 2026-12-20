@@ -94,9 +94,10 @@ HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
 8. 题目要求简短格式（如只返回日期、数字或分类）时，严格按格式只输出结果。
 9. 如果题目包含附件 OCR 文字，优先使用其中的线索。
 10. analyze-image 每题最多调用一次；如果失败或超时，立即改用 web-search，不要重复调用同一图片。
-11. browser-fetch 每题最多调用一次；如果打开失败或连接被重置，立即改用 web-search，不要重复调用同一页面。
-12. 如果 browser-fetch 返回登录/验证墙，立即改用 web-search 搜索 site:zhihu.com 或 site:douyin.com 的公开摘要，不要重复尝试。
-13. 只输出答案本身，不要附来源链接，不要长篇解释。"""
+11. browser-fetch 每题最多调用两次；如果打开失败或连接被重置，立即改用 web-search，不要重复调用同一页面。
+12. 微博榜单/互动榜题：用 browser-fetch 打开 https://m.weibo.cn/search?containerid=100103type%3D1%26q%3D<关键词> 搜索“博主名 月份 互动榜”，从页面链接找到对应帖子，再 browser-fetch 打开帖子，最后用 analyze-image 读取榜单图片。
+13. 如果 browser-fetch 返回登录/验证墙，立即改用 web-search 搜索 site:zhihu.com 或 site:douyin.com 的公开摘要，不要重复尝试。
+14. 只输出答案本身，不要附来源链接，不要长篇解释。"""
 
 
 def download_attachments(prompt):
@@ -155,8 +156,8 @@ def ocr_attachments(paths):
 
 async def browser_fetch(url):
     global _BROWSER_CALLS
-    if _BROWSER_CALLS >= 1:
-        return "浏览器抓取次数已达上限，请直接用 web-search 结果回答。"
+    if _BROWSER_CALLS >= 2:
+        return "浏览器抓取次数已达上限，请直接用已有结果回答。"
     url = (url or "").strip()
     if not url.startswith(("http://", "https://")):
         return "抓取失败：URL 必须以 http:// 或 https:// 开头。"
@@ -199,6 +200,10 @@ async def browser_fetch(url):
                 imgs = await page.eval_on_selector_all(
                     "img",
                     "els => els.map(e => ({src: e.currentSrc || e.src || e.getAttribute('data-src') || '', alt: e.alt || ''}))",
+                )
+                anchors = await page.eval_on_selector_all(
+                    "a[href]",
+                    "els => els.map(e => ({href: e.href, text: (e.innerText || '').trim().slice(0, 40)}))",
                 )
             finally:
                 await context.close()
@@ -246,6 +251,22 @@ async def browser_fetch(url):
                     break
             if image_lines:
                 lines += ["", "图片链接："] + image_lines
+
+            link_lines = []
+            seen_links = set()
+            for item in anchors:
+                href = (item.get("href") or "").strip()
+                if not href.startswith(("http://", "https://")) or href in seen_links:
+                    continue
+                if any(x in href for x in ("passport", "login", "signin", "javascript")):
+                    continue
+                seen_links.add(href)
+                label = (item.get("text") or href)[:40]
+                link_lines.append(f"- {label}: {href}")
+                if len(link_lines) >= 30:
+                    break
+            if link_lines:
+                lines += ["", "页面链接："] + link_lines
             return "\n".join(lines)
     except Exception as e:
         return f"浏览器抓取失败：{e}"
