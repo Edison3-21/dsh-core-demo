@@ -92,7 +92,7 @@ WEIBO_FIND_POST_DEFINITION = {
             "properties": {
                 "user": {"type": "string", "description": "微博博主昵称，例如 BILE比乐宠食"},
                 "keyword": {"type": "string", "description": "帖子正文关键词，例如 9月互动"},
-                "max_pages": {"type": "integer", "description": "最多翻多少页，默认 30"},
+                "max_pages": {"type": "integer", "description": "最多翻多少页，默认 60"},
             },
             "required": ["user", "keyword"],
         },
@@ -310,7 +310,7 @@ async def pre_search(question):
     return "\n\n".join(parts)
 
 
-async def weibo_find_post(user, keyword, max_pages=30):
+async def weibo_find_post(user, keyword, max_pages=60):
     """按博主昵称和关键词翻微博时间线，返回匹配帖子正文和图片链接。"""
     try:
         from playwright.async_api import async_playwright
@@ -321,9 +321,9 @@ async def weibo_find_post(user, keyword, max_pages=30):
     profile_dir = os.environ.get("HB_BROWSER_DIR", "/root/.cache/dsh-browser-profile")
     os.makedirs(profile_dir, exist_ok=True)
     try:
-        max_pages = max(1, min(int(max_pages or 30), 50))
+        max_pages = max(1, min(int(max_pages or 60), 100))
     except Exception:
-        max_pages = 30
+        max_pages = 60
 
     results = []
     uid = str(user) if str(user).isdigit() else None
