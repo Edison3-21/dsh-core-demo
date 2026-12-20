@@ -400,6 +400,8 @@ async def weibo_find_post(user, keyword, max_pages=60):
                     print(f"加载 cookie 失败：{e}", file=sys.stderr)
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto("https://m.weibo.cn/", wait_until="domcontentloaded", timeout=20000)
+                await page.wait_for_timeout(1500)
 
                 if not uid:
                     api = "https://m.weibo.cn/api/container/getIndex?containerid=100103type%3D3%26q%3D" + quote(str(user))
