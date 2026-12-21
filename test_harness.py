@@ -1,6 +1,7 @@
 import asyncio
 import os
 import tempfile
+import time
 
 from PIL import Image
 
@@ -41,6 +42,21 @@ def tool_call(call_id, name, arguments):
                 "type": "function",
                 "function": {"name": name, "arguments": arguments},
             }
+        ],
+    }
+
+
+def multi_tool_call(calls):
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments},
+            }
+            for call_id, name, arguments in calls
         ],
     }
 
@@ -323,6 +339,171 @@ async def test_failure_mid_turn_rolls_back_cleanly():
     print("[通过] 回合中途失败回滚测试通过")
 
 
+# ---------- P1 时间预算 / 并发 / 缓存 ----------
+
+def test_cache_key_ignores_arg_order():
+    assert agent_module.cache_key("web-search", {"a": 1, "b": 2}) == agent_module.cache_key(
+        "web-search", {"b": 2, "a": 1}
+    )
+    assert agent_module.cache_key("web-search", {"a": 1}) != agent_module.cache_key("web-fetch", {"a": 1})
+    print("[通过] 工具缓存键归一化测试通过")
+
+
+async def test_tools_run_concurrently():
+    active = 0
+    peak = 0
+
+    async def slow_tool(query):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.2)
+        active -= 1
+        return f"结果：{query}"
+
+    llm = FakeLLM([
+        multi_tool_call([
+            ("c1", "web-search", '{"query": "a"}'),
+            ("c2", "web-search", '{"query": "b"}'),
+            ("c3", "web-search", '{"query": "c"}'),
+        ]),
+        {"role": "assistant", "content": "汇总"},
+    ])
+    start = time.monotonic()
+    messages = []
+    answer = await run_agent(
+        "问题", messages, llm, [{"type": "function"}],
+        {"web-search": slow_tool}, max_step=3,
+    )
+    elapsed = time.monotonic() - start
+    assert answer == "汇总"
+    assert peak == 3, f"三个搜索工具应并发执行，实际峰值 {peak}"
+    assert elapsed < 0.45, f"并发执行应明显快于串行，实际 {elapsed:.2f}s"
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["c1", "c2", "c3"]
+    assert [m["content"] for m in tool_msgs] == ["结果：a", "结果：b", "结果：c"]
+    print("[通过] 非浏览器工具并发执行测试通过")
+
+
+async def test_browser_tool_stays_serial():
+    active = 0
+    peak = 0
+
+    async def browser_fetch(url):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.05)
+        active -= 1
+        return f"页面：{url}"
+
+    llm = FakeLLM([
+        multi_tool_call([
+            ("b1", "browser-fetch", '{"url": "https://a.com"}'),
+            ("b2", "browser-fetch", '{"url": "https://b.com"}'),
+        ]),
+        {"role": "assistant", "content": "汇总"},
+    ])
+    answer = await run_agent(
+        "问题", [], llm, [{"type": "function"}],
+        {"browser-fetch": browser_fetch}, max_step=3,
+    )
+    assert answer == "汇总"
+    assert peak == 1, "browser-fetch 必须串行执行"
+    print("[通过] 浏览器工具串行执行测试通过")
+
+
+async def test_duplicate_calls_cached():
+    calls = 0
+
+    async def counting_tool(query):
+        nonlocal calls
+        calls += 1
+        return f"第{calls}次结果：{query}"
+
+    llm = FakeLLM([
+        multi_tool_call([
+            ("c1", "web-search", '{"query": "同一个"}'),
+            ("c2", "web-search", '{"query": "同一个"}'),
+        ]),
+        tool_call("c3", "web-search", '{"query": "同一个"}'),
+        {"role": "assistant", "content": "汇总"},
+    ])
+    messages = []
+    answer = await run_agent(
+        "问题", messages, llm, [{"type": "function"}],
+        {"web-search": counting_tool}, max_step=4,
+    )
+    assert answer == "汇总"
+    assert calls == 1, f"同参数重复调用应只执行一次，实际执行 {calls} 次"
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
+    assert tool_msgs[0]["content"] == tool_msgs[1]["content"] == "第1次结果：同一个"
+    assert "缓存结果" in tool_msgs[2]["content"]
+    print("[通过] 重复工具调用去重与缓存测试通过")
+
+
+async def test_tool_timeout():
+    async def hanging_tool(query):
+        await asyncio.sleep(5)
+        return "不该返回"
+
+    llm = FakeLLM([
+        tool_call("c1", "web-search", '{"query": "慢"}'),
+        {"role": "assistant", "content": "超时后的汇总"},
+    ])
+    start = time.monotonic()
+    messages = []
+    answer = await run_agent(
+        "问题", messages, llm, [{"type": "function"}],
+        {"web-search": hanging_tool}, max_step=3, tool_timeout=0.05,
+    )
+    elapsed = time.monotonic() - start
+    assert answer == "超时后的汇总"
+    assert elapsed < 1.0
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
+    assert "超时" in tool_msgs[0]["content"]
+    print("[通过] 工具调用超时测试通过")
+
+
+async def test_deadline_forces_summary_without_tools():
+    class SlowFakeLLM(FakeLLM):
+        async def generate(self, messages, tools=None):
+            await asyncio.sleep(0.1)
+            return await super().generate(messages, tools)
+
+    async def never_called(query):
+        raise AssertionError("时间不足时不应再调用工具")
+
+    # 第 1 步模型调用耗掉 0.1s 后，剩余时间落到 FINAL_RESERVE 以内 → 跳过工具直接汇总
+    llm = SlowFakeLLM([
+        tool_call("c1", "web-search", '{"query": "x"}'),
+        {"role": "assistant", "content": "时间不足后的汇总"},
+    ])
+    messages = []
+    deadline = time.monotonic() + agent_module.FINAL_RESERVE + 0.05
+    answer = await run_agent(
+        "问题", messages, llm, [{"type": "function"}],
+        {"web-search": never_called}, max_step=3, deadline=deadline,
+    )
+    assert answer == "时间不足后的汇总"
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
+    assert tool_msgs and "时间不足" in tool_msgs[0]["content"]
+    assert tool_msgs[0]["tool_call_id"] == "c1"
+    assert llm.calls[-1] is None, "强制汇总时不应再传 tools"
+
+    # 一开始就超时：不进入工具循环，直接汇总
+    llm2 = FakeLLM([{"role": "assistant", "content": "直接汇总"}])
+    messages2 = []
+    answer2 = await run_agent(
+        "问题", messages2, llm2, [{"type": "function"}],
+        {"web-search": never_called}, max_step=3, deadline=time.monotonic() - 1,
+    )
+    assert answer2 == "直接汇总"
+    assert llm2.calls == [None]
+    assert not any(m["role"] == "tool" for m in messages2)
+    print("[通过] 时间不足跳过工具并强制汇总测试通过")
+
+
 async def main():
     test_browser_output_keeps_links_before_body()
     test_to_text_limit()
@@ -340,6 +521,12 @@ async def main():
     await test_llm_non_retryable()
     await test_llm_failure_falls_back_to_tool_result()
     await test_failure_mid_turn_rolls_back_cleanly()
+    test_cache_key_ignores_arg_order()
+    await test_tools_run_concurrently()
+    await test_browser_tool_stays_serial()
+    await test_duplicate_calls_cached()
+    await test_tool_timeout()
+    await test_deadline_forces_summary_without_tools()
     print("\n全部测试通过")
 
 

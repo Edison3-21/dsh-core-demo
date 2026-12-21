@@ -45,6 +45,10 @@ VISION_TILE_HEIGHT = 1600
 VISION_TILE_OVERLAP = 120
 VISION_MAX_TILES = 4
 VISION_TILE_TIMEOUT = 35
+VISION_TOTAL_TIMEOUT = 75.0   # 单次 analyze-image 所有切片合计最多花多久
+
+_PROCESS_START = time.monotonic()
+DEFAULT_DEADLINE_SECONDS = 210.0
 
 WEIBO_BATCH = 4
 WEIBO_MAX_PAGES = 60
@@ -773,6 +777,15 @@ async def weibo_find_post(user, keyword, max_pages=WEIBO_MAX_PAGES):
     )
 
 
+def _time_budget():
+    """单题总时间预算（秒），可用 HB_DEADLINE_SECONDS 覆盖。"""
+    try:
+        value = float(os.environ.get("HB_DEADLINE_SECONDS", DEFAULT_DEADLINE_SECONDS))
+    except Exception:
+        value = DEFAULT_DEADLINE_SECONDS
+    return max(30.0, value)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--baseurl", required=True)
@@ -818,6 +831,8 @@ async def main():
     # 每个进程只跑一题；同进程复用时要清掉上一题留下的熔断和计数
     _VISION_FAILED = False
     _BROWSER_CALLS = 0
+    # 时间预算从进程启动算起（包含附件下载、OCR、模型思考、工具调用）
+    deadline = _PROCESS_START + _time_budget()
 
     # 平台会提供临时模型地址和凭据，不能再用项目自己的 key
     model = os.getenv("HB_MODEL", "default")
@@ -855,11 +870,16 @@ async def main():
             tiles = [path]
 
         prompt = build_vision_prompt(question)
+        vision_deadline = min(deadline, time.monotonic() + VISION_TOTAL_TIMEOUT)
         for index, tile in enumerate(tiles, 1):
+            remaining = vision_deadline - time.monotonic()
+            if remaining <= 5:
+                vision_error = vision_error or "剩余时间不足，未读取全部切片"
+                break
             try:
                 vision_text = await asyncio.wait_for(
                     llm.describe_image(tile, prompt),
-                    timeout=VISION_TILE_TIMEOUT,
+                    timeout=min(VISION_TILE_TIMEOUT, remaining),
                 )
             except Exception as e:
                 # 只有模型本身失败/超时才熔断，避免一题里反复超时
@@ -912,7 +932,7 @@ async def main():
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
         answer = await run_agent(
-            run_prompt, [], llm, tool_defs, tools_map, max_step=max_step
+            run_prompt, [], llm, tool_defs, tools_map, max_step=max_step, deadline=deadline
         )
 
     if not answer:

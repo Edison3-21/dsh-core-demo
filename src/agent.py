@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import json
+import time
 
 from src.llm import LLMError
 from src.log import log
@@ -10,8 +11,21 @@ MAX_MESSAGES = 30          # 最多保留的消息条数，防止上下文无限
 # 上限太低会把链接整段截掉，所以放宽到 12000，由各个工具自己控制输出长度。
 MAX_TOOL_RESULT_CHARS = 12000
 STOP_HINT = "（系统提示）已经达到最大工具调用轮数。请停止调用工具，直接根据前面的结果给出完整的中文答案。"
+TIME_HINT = "（系统提示）本题剩余时间不足，请停止调用工具，直接根据前面的结果给出完整的中文答案。"
 LLM_RETRIES = 2            # 模型调用失败时的总尝试次数
 LLM_RETRY_DELAY = 1.0      # 重试前等待秒数（按尝试次数线性增加）
+
+# 时间预算：deadline 是 time.monotonic() 时间戳；剩余不足 FINAL_RESERVE 时不再调工具，直接汇总
+FINAL_RESERVE = 25.0       # 留给最终汇总答案的时间（秒）
+MIN_SUMMARY_SECONDS = 15.0  # 截止时间已过时，最终汇总仍至少给这么多秒，避免直接交白卷
+DEFAULT_TOOL_TIMEOUT = 45.0
+TOOL_TIMEOUTS = {          # 个别慢工具的单独超时上限（秒）
+    "browser-fetch": 50.0,
+    "weibo-find-post": 80.0,
+    "analyze-image": 100.0,
+}
+# Playwright 持久化 profile 不能并发启动，浏览器工具必须串行
+SERIAL_TOOLS = {"browser-fetch"}
 
 _ERROR_PREFIXES = (
     "搜索失败", "抓取失败", "工具调用失败", "图片分析失败", "图片下载失败",
@@ -77,20 +91,128 @@ def answer_text(msg):
     return (msg.get("content") or "").strip() or "抱歉，模型没有返回有效内容，请重试。"
 
 
-async def generate_with_retry(llm, messages, tools, attempts=LLM_RETRIES):
-    """调用模型，临时性错误自动重试；不可重试的错误（如密钥无效）直接抛出。"""
+async def generate_with_retry(llm, messages, tools, attempts=LLM_RETRIES, deadline=None):
+    """调用模型，临时性错误自动重试；不可重试的错误（如密钥无效）直接抛出。
+
+    传入 deadline 时每次尝试最多等到截止时间，且临近截止时不再重试。
+    """
     last_error = None
     for attempt in range(1, attempts + 1):
+        timeout = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 3:
+                raise LLMError("请求超时：剩余时间不足。")
+            timeout = remaining
+        error = None
         try:
-            return await llm.generate(messages, tools=tools)
+            coro = llm.generate(messages, tools=tools)
+            if timeout is not None:
+                return await asyncio.wait_for(coro, timeout=timeout)
+            return await coro
+        except asyncio.TimeoutError:
+            error = LLMError("请求超时，请检查网络后重试。")
         except LLMError as e:
-            last_error = e
-            retryable = getattr(e, "retryable", True)
-            if attempt >= attempts or not retryable:
-                raise
-            log(f"[模型] 第 {attempt} 次调用失败：{e}，{LLM_RETRY_DELAY * attempt:.1f} 秒后重试", color="yellow")
-            await asyncio.sleep(LLM_RETRY_DELAY * attempt)
+            error = e
+        last_error = error
+        retryable = getattr(error, "retryable", True)
+        if attempt >= attempts or not retryable:
+            raise last_error
+        if deadline is not None and deadline - time.monotonic() <= 5:
+            raise last_error
+        log(f"[模型] 第 {attempt} 次调用失败：{error}，{LLM_RETRY_DELAY * attempt:.1f} 秒后重试", color="yellow")
+        await asyncio.sleep(LLM_RETRY_DELAY * attempt)
     raise last_error
+
+
+def cache_key(name, args):
+    """同参数的工具调用使用同一个缓存键，参数顺序不同也视为同一次调用。"""
+    return name + "|" + json.dumps(args or {}, ensure_ascii=False, sort_keys=True)
+
+
+async def execute_tool_calls(tool_calls, step, tool_map, cache=None, deadline=None,
+                             tool_timeout=DEFAULT_TOOL_TIMEOUT):
+    """执行一轮里的全部工具调用，返回 [(call_id, 结果文本), ...]（保持原顺序）。
+
+    - 相同参数的重复调用只执行一次，其余复用结果（本轮内去重 + 跨轮缓存）
+    - 非浏览器工具并发执行；browser-fetch 等串行工具逐个执行
+    - 每个工具都有超时，且不会超过本题剩余时间
+    """
+    cache = cache if cache is not None else {}
+    prepared = []
+    for index, tc in enumerate(tool_calls):
+        call_id = tc.get("id") or f"call_{step}_{index}"
+        name = tc["function"]["name"]
+        args, error = parse_arguments(tc["function"].get("arguments"))
+        prepared.append({"call_id": call_id, "name": name, "args": args, "error": error, "index": index})
+
+    results = {}
+    pending = {}
+    for item in prepared:
+        if item["error"]:
+            results[item["index"]] = f"工具调用失败：{item['error']}"
+            continue
+        name = item["name"]
+        if name not in tool_map:
+            results[item["index"]] = f"工具调用失败：不存在名为 {name} 的工具。"
+            continue
+        key = cache_key(name, item["args"])
+        if key in cache:
+            results[item["index"]] = "（缓存结果，参数与之前相同）\n" + cache[key]
+            continue
+        pending.setdefault(key, []).append(item)
+
+    async def run_one(item):
+        name, args = item["name"], item["args"]
+        log(f"   -> {name} {json.dumps(args, ensure_ascii=False)}", color="dim")
+        timeout = TOOL_TIMEOUTS.get(name, tool_timeout)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "工具调用失败：本题时间预算已用完，请直接根据已有结果回答。"
+            timeout = min(timeout, remaining)
+        try:
+            result = tool_map[name](**args)
+            # 工具既可以是 async 函数，也可以是普通函数
+            if inspect.isawaitable(result):
+                result = await asyncio.wait_for(result, timeout=timeout)
+        except asyncio.TimeoutError:
+            result = f"工具调用失败：调用超时（超过 {timeout:.0f} 秒），请改用其他工具或根据已有结果回答。"
+        except TypeError as e:
+            result = f"工具调用失败：参数不匹配（{e}）。"
+        except Exception as e:
+            result = f"工具调用失败：{e}"
+        if not isinstance(result, str):
+            try:
+                result = json.dumps(result, ensure_ascii=False)
+            except TypeError:
+                result = str(result)
+        log(f"   <- {name} 返回 {len(result)} 字", color="dim")
+        return result
+
+    concurrent_items = []
+    serial_items = []
+    for key, items in pending.items():
+        first = items[0]
+        if first["name"] in SERIAL_TOOLS:
+            serial_items.append((key, first))
+        else:
+            concurrent_items.append((key, first))
+
+    if concurrent_items:
+        outputs = await asyncio.gather(*[run_one(item) for _key, item in concurrent_items])
+        for (key, _item), output in zip(concurrent_items, outputs):
+            cache[key] = output
+            for dup in pending[key]:
+                results[dup["index"]] = output
+
+    for key, item in serial_items:
+        output = await run_one(item)
+        cache[key] = output
+        for dup in pending[key]:
+            results[dup["index"]] = output
+
+    return [(item["call_id"], results[item["index"]]) for item in prepared]
 
 
 def rollback_turn(messages):
@@ -129,33 +251,50 @@ def fallback_answer(messages):
     return ""
 
 
-async def best_effort_answer(llm, messages, error):
+async def best_effort_answer(llm, messages, error, deadline=None):
     """出错时先尝试不带工具再问一次模型，再退回到工具结果里提取。"""
     if getattr(error, "retryable", True):
-        try:
-            msg = await llm.generate(messages, tools=None)
-            if (msg.get("content") or "").strip():
-                return msg
-        except Exception as e:
-            log(f"[模型] 兜底回答失败：{e}", color="yellow")
+        remaining = deadline - time.monotonic() if deadline is not None else None
+        if remaining is None or remaining > 3:
+            try:
+                coro = llm.generate(messages, tools=None)
+                if remaining is not None:
+                    msg = await asyncio.wait_for(coro, timeout=remaining)
+                else:
+                    msg = await coro
+                if (msg.get("content") or "").strip():
+                    return msg
+            except Exception as e:
+                log(f"[模型] 兜底回答失败：{e}", color="yellow")
     text = fallback_answer(messages)
     if text:
         return {"role": "assistant", "content": text}
     return None
 
 
-async def run_agent(user_input, messages, llm, tool_definitions, tool_map, max_step=8):
+async def run_agent(user_input, messages, llm, tool_definitions, tool_map, max_step=8,
+                    deadline=None, tool_timeout=DEFAULT_TOOL_TIMEOUT):
+    """执行一轮对话。
+
+    deadline: time.monotonic() 时间戳；剩余时间不足 FINAL_RESERVE 时停止调工具、直接汇总。
+    """
     messages.append({"role": "user", "content": user_input})
     trim_messages(messages)
+    cache = {}
+    forced_reason = None
 
     for step in range(1, max_step + 1):
+        if deadline is not None and deadline - time.monotonic() <= FINAL_RESERVE:
+            forced_reason = TIME_HINT
+            break
+
         log(f"\n[第 {step}/{max_step} 步] 正在思考...", color="cyan")
 
         try:
-            msg = await generate_with_retry(llm, messages, tool_definitions)
+            msg = await generate_with_retry(llm, messages, tool_definitions, deadline=deadline)
         except LLMError as e:
             # 模型报错时不要直接放弃：先尝试不带工具再要一次答案，再退回到工具结果
-            final = await best_effort_answer(llm, messages, e)
+            final = await best_effort_answer(llm, messages, e, deadline=deadline)
             if final is None:
                 rollback_turn(messages)
                 print(f"\n[错误] {e}")
@@ -177,46 +316,46 @@ async def run_agent(user_input, messages, llm, tool_definitions, tool_map, max_s
 
         log(f"[工具] 模型请求调用 {len(tool_calls)} 个工具", color="yellow")
 
-        # 逐个执行本轮所有工具，并把结果写回上下文
-        for index, tc in enumerate(tool_calls):
-            name = tc["function"]["name"]
-            call_id = tc.get("id") or f"call_{step}_{index}"
-            args, error = parse_arguments(tc["function"].get("arguments"))
+        # 剩余时间不够再跑工具：给每个 tool_call 补一条说明，然后去强制汇总
+        if deadline is not None and deadline - time.monotonic() <= FINAL_RESERVE:
+            for index, tc in enumerate(tool_calls):
+                call_id = tc.get("id") or f"call_{step}_{index}"
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": "（本题剩余时间不足，已跳过该工具调用，请直接根据已有结果回答）",
+                })
+            forced_reason = TIME_HINT
+            break
 
-            if error:
-                result = f"工具调用失败：{error}"
-            elif name not in tool_map:
-                result = f"工具调用失败：不存在名为 {name} 的工具。"
-            else:
-                log(f"   -> {name} {json.dumps(args, ensure_ascii=False)}", color="dim")
-                try:
-                    result = tool_map[name](**args)
-                    # 工具既可以是 async 函数，也可以是普通函数
-                    if inspect.isawaitable(result):
-                        result = await result
-                except TypeError as e:
-                    result = f"工具调用失败：参数不匹配（{e}）。"
-                except Exception as e:
-                    result = f"工具调用失败：{e}"
-
-            result = to_text(result)
-            log(f"   <- {name} 返回 {len(result)} 字", color="dim")
+        results = await execute_tool_calls(
+            tool_calls, step, tool_map, cache=cache,
+            deadline=deadline, tool_timeout=tool_timeout,
+        )
+        for call_id, result in results:
             messages.append({
                 "role": "tool",
                 "tool_call_id": call_id,
-                "content": result,
+                "content": to_text(result),
             })
 
         # 关键：这里不 return，继续下一轮，让模型拿到工具结果后自动汇总
 
-    # 一直调用工具直到步数用完，强制模型不调用工具、直接汇总
-    log("\n[提示] 已达到最大工具调用轮数，停止搜索并汇总答案...", color="yellow")
-    messages.append({"role": "user", "content": STOP_HINT})
+    # 步数用完或时间不足：强制模型不调用工具、直接汇总
+    hint = forced_reason or STOP_HINT
+    if forced_reason == TIME_HINT:
+        log("\n[提示] 剩余时间不足，停止调用工具并汇总答案...", color="yellow")
+    else:
+        log("\n[提示] 已达到最大工具调用轮数，停止搜索并汇总答案...", color="yellow")
+    summary_deadline = deadline
+    if deadline is not None and deadline - time.monotonic() < MIN_SUMMARY_SECONDS:
+        summary_deadline = time.monotonic() + MIN_SUMMARY_SECONDS
+    messages.append({"role": "user", "content": hint})
     try:
-        final_msg = await generate_with_retry(llm, messages, None)
+        final_msg = await generate_with_retry(llm, messages, None, deadline=summary_deadline)
     except LLMError as e:
         messages.pop()          # 先移除提示语，再兜底
-        final_msg = await best_effort_answer(llm, messages, e)
+        final_msg = await best_effort_answer(llm, messages, e, deadline=summary_deadline)
         if final_msg is None:
             rollback_turn(messages)
             print(f"\n[错误] {e}")
