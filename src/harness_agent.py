@@ -163,7 +163,8 @@ HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
 11. browser-fetch 每题最多调用两次；如果打开失败或连接被重置，立即改用 web-search，不要重复调用同一页面。
 12. 微博榜单/互动榜题：用 weibo-find-post(user="博主昵称", keyword="月份+互动") 翻时间线找到帖子和图片链接，再用 analyze-image 读取榜单图片；如果解析不到 UID，可用 browser-fetch 打开帖子页找到 profile/<uid> 后把数字 UID 传给 user。
 13. 如果 browser-fetch 返回登录/验证墙，立即改用 web-search 搜索 site:zhihu.com 或 site:douyin.com 的公开摘要，不要重复尝试。
-14. 只输出答案本身，不要附来源链接，不要长篇解释。"""
+14. 题目问某次具体变更（例如补录编号、修改日期、新增内容）的日期和 Source 时，必须打开对应的更新日志/历史页面，逐行匹配变更描述，取匹配行的日期和 Source；不要取同年的其他更新或最新一条。
+15. 只输出答案本身，不要附来源链接，不要长篇解释。"""
 
 
 def download_attachments(prompt):
