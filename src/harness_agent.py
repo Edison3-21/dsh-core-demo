@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import contextlib
+import copy
 import hashlib
 import html
 import io
@@ -111,17 +112,39 @@ def load_cookie_file():
     return cookies
 
 
-async def harness_web_search(query, backend="deepseek"):
-    # 附件题时间紧，固定走 DeepSeek，避免 DuckDuckGo 超时
-    if backend in ("", "auto", None):
-        backend = "deepseek"
+async def harness_web_search(query, backend="auto"):
+    if backend in ("", None):
+        backend = "auto"
     return await web_search(query, backend=backend)
 
 
-ATTACH_TOOL_DEFINITIONS = [
-    item for item in TOOL_DEFINITIONS
-    if item["function"]["name"] in ("web-search", "web-fetch")
-]
+def available_search_backends():
+    """评测环境实际可用的搜索后端（已去掉 DuckDuckGo）。"""
+    return ["auto"] + [name for name in tools_module.available_backends() if name != "duckduckgo"]
+
+
+def harness_tool_definitions():
+    """按实际可用后端裁剪 web-search 的 backend 枚举，避免模型选到不可用的后端。"""
+    allowed = available_search_backends()
+    defs = []
+    for item in TOOL_DEFINITIONS:
+        if item["function"]["name"] == "web-search":
+            item = copy.deepcopy(item)
+            props = item["function"]["parameters"]["properties"]
+            props["backend"]["enum"] = allowed
+            props["backend"]["description"] = "搜索后端，默认 auto：并发使用所有可用后端并合并去重"
+        defs.append(item)
+    return defs
+
+
+def attach_tool_definitions():
+    return [
+        item for item in harness_tool_definitions()
+        if item["function"]["name"] in ("web-search", "web-fetch")
+    ]
+
+
+ATTACH_TOOL_DEFINITIONS = attach_tool_definitions()
 ATTACH_TOOL_MAP = {
     "web-search": harness_web_search,
     "web-fetch": tool_map["web-fetch"],
@@ -175,28 +198,41 @@ WEIBO_FIND_POST_DEFINITION = {
     },
 }
 
-HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。
-工作方式：
-1. 需要时调用 web-search 或 web-fetch 查证，只使用工具返回的真实内容；网页中有图表或图片时，可以调用 analyze-image 读取图片内容；抖音、知乎、微博等需要 JavaScript 渲染的页面可以调用 browser-fetch。
-2. 必须给出一个明确答案，不要以“无法核实/无法给出可靠答案”为由拒绝；资料不完整时，根据已有线索给出最可能的结论。
-3. 先确认题目所指的对象（平台、频道、人物、条目），不要拿同名或相似对象的数据代替。
-4. 判断某个账号“获赞最高的回答”涉及什么领域时，必须查看那条最高赞回答的具体标题或内容，不能根据账号名称、认证或简介推断。
-5. 年龄、所在地等个人信息优先使用本人主页的公开标注，不要用第三方抓取或过时资料。
-6. 题目涉及网页里的榜单截图、长图、图表时，必须先用 web-fetch 找到图片链接，再调用 analyze-image 读取；不要凭文字或常识猜测。
-7. 题目出现具体日期、月份或年份时，必须按该时间点回答：搜索时带上该日期，优先使用当时发布的报道或历史快照；如果当前页面显示的是更新后的实时数据，不要拿它代替该日期的值；找不到历史来源时明确说明。
-8. 题目要求简短格式（如只返回日期、数字或分类）时，严格按格式只输出结果。
-9. 如果题目包含附件 OCR 文字，优先使用其中的线索。
-10. analyze-image 每题最多调用一次；如果失败或超时，立即改用 web-search，不要重复调用同一图片。
-11. browser-fetch 每题最多调用两次；如果打开失败或连接被重置，立即改用 web-search，不要重复调用同一页面。
-12. 微博榜单/互动榜题：用 weibo-find-post(user="博主昵称", keyword="月份+互动") 翻时间线找到帖子和图片链接，再用 analyze-image 读取榜单图片；如果解析不到 UID，可用 browser-fetch 打开帖子页找到 profile/<uid> 后把数字 UID 传给 user。
-13. 如果 browser-fetch 返回登录/验证墙，立即改用 web-search 搜索 site:zhihu.com 或 site:douyin.com 的公开摘要，不要重复尝试。
-14. 题目问某次具体变更（例如补录编号、修改日期、新增内容）的日期和 Source 时，必须打开对应的更新日志/历史页面，逐行匹配变更描述，取匹配行的日期和 Source；不要取同年的其他更新或最新一条。
-15. 只输出答案本身，不要附来源链接，不要长篇解释。"""
+HARNESS_PROMPT = """你是检索问答 Agent，负责回答事实性问题。只依据工具返回的真实内容作答，不编造。
+
+答题要求：
+1. 必须给出明确答案；资料不完整时根据已有线索给出最可能的结论，不要以“无法核实”为由拒绝。
+2. 只输出答案本身，不附来源链接、不要长篇解释；题目要求简短格式（日期、数字、分类等）时严格按格式输出。
+3. 先确认题目所指的对象（平台、频道、人物、条目），不要用同名或相似对象的数据代替。
+4. 题目涉及具体日期、月份或年份时，按该时间点作答：搜索时带上时间词，优先当时发布的报道或历史版本，不要用更新后的实时数据代替。
+5. 需要核对具体条目（某条最高赞回答、某次更新记录、某个榜单名次等）时，必须打开原始页面或原图，定位到对应条目逐条核对，不能根据名称、简介或最新一条推断。
+6. 题目附带 OCR 文字时，优先使用其中的线索。
+
+工具使用：
+7. 先用 web-search 查证；需要细读页面用 web-fetch，需要表格用 extract-tables。网页里的图表、榜单截图先用 web-fetch 拿到图片链接，再调用 analyze-image 读取。
+8. analyze-image 每题最多调用一次，失败或超时立即改用 web-search；browser-fetch 用于需要 JavaScript 渲染或登录态的页面，每题最多两次，遇到登录/验证墙立即改用 web-search 搜索公开摘要。
+9. 微博榜单/互动榜类题目：用 weibo-find-post(user=博主昵称或数字 UID, keyword=月份+关键词) 找帖子和图片链接，再用 analyze-image 读图；找不到 UID 时可用 browser-fetch 打开帖子页找 profile/<uid>。
+10. 工具报错、超时或结果为空时，换关键词或换工具重试，不要重复调用同一失败请求。"""
+
+
+def extract_attachment_urls(prompt):
+    """从题目里提取附件图片链接：支持 Markdown 图片，也支持裸的图片 URL。"""
+    text = prompt or ""
+    urls = re.findall(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", text)
+    bare = re.findall(
+        r"https?://[^\s)\]>\"']+\.(?:png|jpe?g|gif|webp)(?:\?[^\s)\]>\"']*)?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    for url in bare:
+        if url not in urls:
+            urls.append(url)
+    return urls
 
 
 def download_attachments(prompt):
     """题目里的附件 ticket 几分钟就过期，收到题目时立刻下载到本地。"""
-    urls = re.findall(r"!\[[^\]]*\]\((https?://[^)]+)\)", prompt)
+    urls = extract_attachment_urls(prompt)
     if not urls:
         return []
 
@@ -224,24 +260,49 @@ def download_attachments(prompt):
     return saved
 
 
+def ocr_text_usable(text, has_chinese_lang=True):
+    """判断 OCR 结果是否可信。
+
+    没装 chi_sim 时回退到 eng 识别中文截图，往往只吐出一两个数字/字母，
+    这种结果不能当成“OCR 成功”，否则会把乱码塞进提示词并跳过后续兜底。
+    """
+    compact = re.sub(r"\s+", "", text or "")
+    if len(compact) < 6:
+        return False
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", compact))
+    alnum = len(re.findall(r"[A-Za-z0-9]", compact))
+    if cjk >= 4:
+        return True
+    if not has_chinese_lang:
+        return len(compact) >= 20 and alnum >= 12
+    return alnum >= 6
+
+
 def ocr_attachments(paths):
-    """识别附件图片里的文字；没装 OCR 时返回空字符串。"""
+    """识别附件图片里的文字；没装 OCR 或识别结果不可信时返回空字符串。"""
     try:
         import pytesseract
         from PIL import Image
     except ImportError:
         return ""
 
+    has_chinese = True
     texts = []
     for path in paths:
         try:
             image = Image.open(path)
-            try:
-                text = pytesseract.image_to_string(image, lang="eng+chi_sim")
-            except Exception:
+            if has_chinese:
+                try:
+                    text = pytesseract.image_to_string(image, lang="eng+chi_sim")
+                except Exception as e:
+                    if "chi_sim" not in str(e).lower():
+                        raise
+                    has_chinese = False
+                    text = pytesseract.image_to_string(image, lang="eng")
+            else:
                 text = pytesseract.image_to_string(image, lang="eng")
             text = " ".join(text.split())
-            if text:
+            if ocr_text_usable(text, has_chinese):
                 texts.append(text)
         except Exception as e:
             print(f"OCR 失败：{e}", file=sys.stderr)
@@ -720,6 +781,7 @@ async def weibo_find_post(user, keyword, max_pages=WEIBO_MAX_PAGES):
 
     results = []
     status = "ok"
+    last_error = ""
     pages_scanned = 0
     page = 1
     while page <= max_pages:
@@ -730,12 +792,15 @@ async def weibo_find_post(user, keyword, max_pages=WEIBO_MAX_PAGES):
         outcomes = await asyncio.gather(*[
             asyncio.to_thread(_fetch_timeline_page, uid, p, cookies) for p in batch
         ])
-        for p, (st, posts, _err) in zip(batch, outcomes):
+        any_ok = False
+        batch_errors = []
+        for p, (st, posts, err) in zip(batch, outcomes):
             pages_scanned = p
             if st == "ok":
                 if not posts:
                     status = "end"
                     break
+                any_ok = True
                 for post in posts:
                     if keyword_matches(post["text"], keyword_text):
                         results.append(post)
@@ -747,7 +812,16 @@ async def weibo_find_post(user, keyword, max_pages=WEIBO_MAX_PAGES):
             elif st == "empty":
                 status = "end"
                 break
+            elif st == "error":
+                batch_errors.append(err or "请求失败")
         if results or status != "ok":
+            break
+        if not any_ok:
+            if batch_errors:
+                status = "error"
+                last_error = batch_errors[0]
+            else:
+                status = "end"
             break
         page = batch[-1] + 1
 
@@ -770,6 +844,11 @@ async def weibo_find_post(user, keyword, max_pages=WEIBO_MAX_PAGES):
         return (
             f"微博时间线检索超时（已翻 {pages_scanned} 页），未找到包含「{keyword_text}」的帖子；"
             "请换更短的关键词（例如只保留月份）或改用 web-search。"
+        )
+    if status == "error":
+        return (
+            f"微博时间线抓取失败：{last_error}（已翻 {pages_scanned} 页）。"
+            "请改用 web-search 搜索该博主的帖子。"
         )
     return (
         f"翻到第 {pages_scanned} 页，没有找到包含「{keyword_text}」的帖子"
@@ -809,15 +888,162 @@ def write_answer_log(prompt, answer):
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def write_trace(prompt, answer):
+_ANSWER_PREFIXES = (
+    "最终答案：", "最终答案:", "答案是：", "答案是:", "答案如下：", "答案：", "答案:",
+    "答：", "答:", "结论：", "结论:", "answer:",
+)
+_QUOTE_PAIRS = (("“", "”"), ('"', '"'), ("'", "'"), ("「", "」"), ("『", "』"), ("‘", "’"))
+_SOURCE_SUFFIX = re.compile(
+    r"[（(]\s*(?:来源|参考|链接|资料来源|出处|via)[^）)]*[）)]\s*$", re.IGNORECASE
+)
+_MATCH_NOISE = re.compile(r"[\s，。,.!！?？:：;；\"'“”‘’「」『』（）()\[\]【】《》<>]")
+
+
+def normalize_answer(answer):
+    """清理模型答案的前后缀、引号和来源标注，方便评测做精确匹配。"""
+    original = (answer or "").strip()
+    if not original:
+        return original
+
+    lines = [ln.strip().strip("*").strip() for ln in original.splitlines() if ln.strip()]
+    picked = None
+    for line in lines:
+        lower = line.lower()
+        for prefix in _ANSWER_PREFIXES:
+            if lower.startswith(prefix.lower()) and len(line) > len(prefix):
+                picked = line[len(prefix):].strip()
+                break
+        if picked is not None:
+            break
+    if picked is not None:
+        text = picked
+    elif lines and len(lines[0]) <= 100:
+        text = lines[0]
+    else:
+        text = original
+
+    text = text.strip().strip("*").strip()
+    # “根据搜索结果，答案是：X”这类前缀
+    stripped = re.sub(r"^.*?(?:最终答案|答案|答)\s*(?:是|为)?\s*[：:]\s*", "", text, count=1).strip()
+    if stripped:
+        text = stripped
+    for _ in range(4):
+        before = text
+        text = _SOURCE_SUFFIX.sub("", text).strip()
+        text = text.rstrip("。.!！ ").strip()
+        for left, right in _QUOTE_PAIRS:
+            if len(text) >= 2 and text.startswith(left) and text.endswith(right):
+                text = text[len(left):len(text) - len(right)].strip()
+        if text == before:
+            break
+    return text or original
+
+
+def _norm_for_match(text):
+    return _MATCH_NOISE.sub("", text or "").lower()
+
+
+def answer_is_grounded(answer, tool_texts):
+    """答案核心内容是否在工具结果中出现过（宽松匹配，用于触发答案自查）。"""
+    core = _norm_for_match(answer)
+    if len(core) < 2:
+        return True
+    blob = _norm_for_match("\n".join(tool_texts or []))
+    if not blob:
+        return True
+    if core in blob:
+        return True
+    if len(core) > 12:
+        for i in range(0, len(core) - 4, 4):
+            if core[i:i + 4] in blob:
+                return True
+    return False
+
+
+VERIFY_HINT = (
+    "（系统提示）请核对上面的工具结果：你刚才的答案是「{answer}」。"
+    "如果资料不支持这个答案，请根据资料给出最可能的答案；如果支持，原样返回该答案。只输出答案本身。"
+)
+VERIFY_MIN_REMAINING = 45.0
+VERIFY_MAX_ANSWER_CHARS = 60
+
+
+async def maybe_verify_answer(answer, messages, llm, deadline=None):
+    """短答案在工具结果里找不到依据时，让模型对照资料自查一次；时间不够就跳过。"""
+    answer = (answer or "").strip()
+    if not answer or len(answer) > VERIFY_MAX_ANSWER_CHARS:
+        return answer
+    tool_texts = [m.get("content") or "" for m in messages if m.get("role") == "tool"]
+    if not tool_texts or answer_is_grounded(answer, tool_texts):
+        return answer
+    timeout = None
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining < VERIFY_MIN_REMAINING:
+            return answer
+        timeout = remaining
+    check_messages = list(messages) + [
+        {"role": "user", "content": VERIFY_HINT.format(answer=answer)}
+    ]
+    try:
+        coro = llm.generate(check_messages, tools=None)
+        msg = await asyncio.wait_for(coro, timeout=timeout) if timeout else await coro
+        checked = normalize_answer(msg.get("content") or "")
+        if checked:
+            return checked
+    except Exception as e:
+        print(f"答案自查失败：{e}", file=sys.stderr)
+    return answer
+
+
+def write_trace(prompt, answer, messages=None):
+    """把本轮完整对话（含工具调用、结果）写到 harness_trace.jsonl，方便复盘失败题。"""
     # Runner 在自己的临时目录启动 Agent，脚本会通过 HB_WORKDIR 把目录传进来
     workdir = os.environ.get("HB_WORKDIR") or os.getcwd()
     trace_path = os.path.abspath(os.path.join(workdir, "harness_trace.jsonl"))
     now = int(time.time() * 1000)
-    records = [
-        {"seq": 0, "turn": 1, "time": now, "role": "user", "content": prompt},
-        {"seq": 1, "turn": 1, "time": now + 1, "role": "assistant", "content": answer},
-    ]
+
+    records = []
+    tool_names = {}
+    for msg in (messages or []):
+        role = msg.get("role")
+        content = msg.get("content") or ""
+        record = {"role": role, "content": content}
+        if role == "assistant" and msg.get("tool_calls"):
+            calls = []
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function") or {}
+                tool_names[tc.get("id")] = fn.get("name")
+                calls.append({
+                    "id": tc.get("id"),
+                    "name": fn.get("name"),
+                    "arguments": fn.get("arguments"),
+                })
+            record["tool_calls"] = calls
+        if role == "tool":
+            call_id = msg.get("tool_call_id")
+            record["tool_call_id"] = call_id
+            record["name"] = tool_names.get(call_id, "")
+            if len(content) > 4000:
+                record["content"] = content[:4000] + "\n...[trace 截断]"
+        records.append(record)
+
+    if not records:
+        records = [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": answer},
+        ]
+    else:
+        # 第一条 user 消息用原始题目（run_prompt 里可能拼了 OCR 文本）
+        if records[0].get("role") == "user":
+            records[0]["content"] = prompt
+        if records[-1].get("role") != "assistant" or records[-1].get("content") != answer:
+            records.append({"role": "assistant", "content": answer})
+
+    for seq, record in enumerate(records):
+        record["seq"] = seq
+        record["turn"] = 1
+        record["time"] = now + seq
     with open(trace_path, "w", encoding="utf-8") as f:
         for record in records:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -836,6 +1062,10 @@ async def main():
 
     # 平台会提供临时模型地址和凭据，不能再用项目自己的 key
     model = os.getenv("HB_MODEL", "default")
+    if not tools_module._key_ready(tools_module.DEEPSEEK_API_KEY) and args.key:
+        # 评测机没有 .env 时，搜索复用 runner 传入的凭据，避免 web-search 整体不可用
+        tools_module.DEEPSEEK_API_KEY = args.key
+        tools_module.DEEPSEEK_BASE_URL = args.baseurl
     llm = LLM(
         api_key=args.key,
         base_url=args.baseurl,
@@ -910,15 +1140,20 @@ async def main():
         ocr_text = ocr_attachments(saved)
         if ocr_text:
             run_prompt = args.text + "\n\n附件 OCR 文字：\n" + ocr_text
-            tool_defs = ATTACH_TOOL_DEFINITIONS
+            tool_defs = attach_tool_definitions()
             tools_map = dict(ATTACH_TOOL_MAP)
             max_step = 5
         else:
-            run_prompt = args.text + "\n\n（附件是图片，OCR 未识别出文字；请根据题目文字直接给出最可能的答案，不要调用工具。）"
-            tool_defs, tools_map, max_step = [], {}, 1
+            run_prompt = (
+                args.text
+                + "\n\n（附件是图片，OCR 未识别出可用文字；请用 web-search 或 web-fetch 根据题目线索查证后再回答，不要凭空猜测。）"
+            )
+            tool_defs = attach_tool_definitions()
+            tools_map = dict(ATTACH_TOOL_MAP)
+            max_step = 4
     else:
         run_prompt = args.text
-        tool_defs = TOOL_DEFINITIONS + [
+        tool_defs = harness_tool_definitions() + [
             ANALYZE_IMAGE_DEFINITION,
             BROWSER_FETCH_DEFINITION,
             WEIBO_FIND_POST_DEFINITION,
@@ -929,18 +1164,22 @@ async def main():
         tools_map["weibo-find-post"] = weibo_find_post
         max_step = 8
 
+    messages = []
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
         answer = await run_agent(
-            run_prompt, [], llm, tool_defs, tools_map, max_step=max_step, deadline=deadline
+            run_prompt, messages, llm, tool_defs, tools_map,
+            max_step=max_step, deadline=deadline,
         )
 
     if not answer:
         print(captured.getvalue().strip() or "Agent 没有生成答案。", file=sys.stderr)
         return 1
 
+    answer = normalize_answer(answer)
+    answer = await maybe_verify_answer(answer, messages, llm, deadline=deadline)
     write_answer_log(args.text, answer)
-    trace_path = write_trace(args.text, answer)
+    trace_path = write_trace(args.text, answer, messages)
     result = {"answer": answer, "outputs": [], "trace": trace_path}
 
     print("<hb_result>")

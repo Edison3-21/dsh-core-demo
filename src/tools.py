@@ -27,6 +27,7 @@ MAX_LINKS = 30
 MAX_TABLES = 3
 PREVIEW_ROWS = 5
 REQUEST_TIMEOUT = 15
+BACKEND_TIMEOUT = 12.0  # 单个搜索后端的超时时间（秒），各后端并发执行，互不拖累
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (course-project; data-crawling-demo) AppleWebKit/537.36"
 }
@@ -194,6 +195,17 @@ def merge_results(groups):
     return merged
 
 
+async def _run_backend(name, func, query):
+    """执行单个搜索后端，返回 (后端名, 综合回答, 结果列表, 错误信息)。"""
+    try:
+        answer, results = await asyncio.wait_for(func(query), timeout=BACKEND_TIMEOUT)
+        return name, answer, results, None
+    except asyncio.TimeoutError:
+        return name, "", [], f"{name}: 请求超时（超过 {BACKEND_TIMEOUT:.0f} 秒）"
+    except Exception as e:
+        return name, "", [], f"{name}: {str(e)[:80]}"
+
+
 async def web_search(query: str, backend: str = "auto") -> str:
     query = (query or "").strip()
     if not query:
@@ -209,18 +221,21 @@ async def web_search(query: str, backend: str = "auto") -> str:
     elif backend in all_backends:
         selected = {backend: all_backends[backend]}
     else:
-        return f"搜索失败：后端 {backend} 未配置。请检查 .env 中的密钥，或改用 auto/duckduckgo。"
+        return f"搜索失败：后端 {backend} 未配置。请检查 .env 中的密钥，或改用 auto。"
+
+    # 各后端并发执行，按配置顺序合并结果；单个后端超时或失败不影响整体
+    outcomes = await asyncio.gather(*[
+        _run_backend(name, func, query) for name, func in selected.items()
+    ])
 
     answers = []
     groups = []
     errors = []
     used = []
-    for name, func in selected.items():
-        try:
-            answer, results = await func(query)
-        except Exception as e:
-            errors.append(f"{name}: {str(e)[:80]}")
-            log(f"[工具] {name} 搜索失败：{e}", "debug")
+    for name, answer, results, error in outcomes:
+        if error:
+            errors.append(error)
+            log(f"[工具] {name} 搜索失败：{error}", "debug")
             continue
         if answer:
             answers.append(answer)

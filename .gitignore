@@ -9,3 +9,9 @@ data/cleaned/*
 
 # 运行时生成的会话记录
 sessions/
+
+# 评测调试产物
+harness_trace.jsonl
+harness_answers.jsonl
+*.bundle
+save_cookies.ps1

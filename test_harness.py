@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import tempfile
 import time
@@ -7,6 +8,7 @@ from PIL import Image
 
 import src.agent as agent_module
 import src.harness_agent as ha
+import src.tools as tools_module
 from src.agent import MAX_TOOL_RESULT_CHARS, run_agent, to_text
 from src.llm import LLMError
 
@@ -504,6 +506,257 @@ async def test_deadline_forces_summary_without_tools():
     print("[通过] 时间不足跳过工具并强制汇总测试通过")
 
 
+# ---------- P1 第二批：多后端搜索 / 附件 OCR / 答案后处理 / trace ----------
+
+async def test_web_search_backends_concurrent():
+    async def slow_backend(query):
+        await asyncio.sleep(0.2)
+        return "", [{"title": "A", "url": "https://a.com/1", "content": "a"}]
+
+    async def fast_backend(query):
+        return "综合", [{"title": "B", "url": "https://b.com/2", "content": "b"}]
+
+    async def hang_backend(query):
+        await asyncio.sleep(2)
+        return "", [{"title": "C", "url": "https://c.com/3", "content": "c"}]
+
+    original_available = tools_module.available_backends
+    original_timeout = tools_module.BACKEND_TIMEOUT
+    try:
+        tools_module.available_backends = lambda: {"slow": slow_backend, "fast": fast_backend}
+        start = time.monotonic()
+        text = await tools_module.web_search("测试", backend="auto")
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.35, f"多后端应并发执行，实际 {elapsed:.2f}s"
+        assert "搜索后端：slow、fast" in text
+        assert "https://a.com/1" in text and "https://b.com/2" in text
+        assert "综合回答：综合" in text
+
+        tools_module.available_backends = lambda: {"hang": hang_backend, "fast": fast_backend}
+        tools_module.BACKEND_TIMEOUT = 0.05
+        start = time.monotonic()
+        text2 = await tools_module.web_search("测试", backend="auto")
+        elapsed2 = time.monotonic() - start
+        assert elapsed2 < 0.5, f"单个后端超时不应拖住整体，实际 {elapsed2:.2f}s"
+        assert "部分后端失败" in text2 and "超时" in text2
+        assert "https://b.com/2" in text2
+    finally:
+        tools_module.available_backends = original_available
+        tools_module.BACKEND_TIMEOUT = original_timeout
+    print("[通过] 多后端搜索并发与单后端超时测试通过")
+
+
+def test_harness_tool_definitions_filter_backends():
+    original = tools_module.available_backends
+    tools_module.available_backends = lambda: {
+        "deepseek": object(), "tavily": object(), "duckduckgo": object()
+    }
+    try:
+        defs = ha.harness_tool_definitions()
+    finally:
+        tools_module.available_backends = original
+    search_def = next(d for d in defs if d["function"]["name"] == "web-search")
+    enum = search_def["function"]["parameters"]["properties"]["backend"]["enum"]
+    assert enum == ["auto", "deepseek", "tavily"], f"枚举应按可用后端裁剪，实际 {enum}"
+    original_def = next(d for d in ha.TOOL_DEFINITIONS if d["function"]["name"] == "web-search")
+    assert "duckduckgo" in original_def["function"]["parameters"]["properties"]["backend"]["enum"]
+    print("[通过] 搜索后端枚举按可用后端裁剪测试通过")
+
+
+def test_extract_attachment_urls():
+    prompt = (
+        "看图 ![img](https://cdn.example.com/a.png?ticket=1) 以及 "
+        "https://cdn.example.com/b.jpg 还有重复 https://cdn.example.com/a.png?ticket=1"
+    )
+    urls = ha.extract_attachment_urls(prompt)
+    assert urls == ["https://cdn.example.com/a.png?ticket=1", "https://cdn.example.com/b.jpg"]
+    assert ha.extract_attachment_urls("没有图片的问题") == []
+    print("[通过] 附件链接提取测试通过")
+
+
+def test_ocr_text_usable():
+    assert ha.ocr_text_usable("9月粉丝互动榜 第一名 测试昵称", True)
+    assert ha.ocr_text_usable("Ranking 2026 TOP 1 nickname", True)
+    assert not ha.ocr_text_usable("9 TOP 1", False)
+    assert not ha.ocr_text_usable("", True)
+    assert not ha.ocr_text_usable("   ", True)
+    assert ha.ocr_text_usable("This is an English screenshot with enough text 2026", False)
+    print("[通过] OCR 结果可信度过滤测试通过")
+
+
+def test_normalize_answer():
+    assert ha.normalize_answer("答案：来偷浮生的半日闲") == "来偷浮生的半日闲"
+    assert ha.normalize_answer("最终答案：「测试昵称」。") == "测试昵称"
+    assert ha.normalize_answer("根据搜索结果，答案是：2026年9月1日（来源：某网站）") == "2026年9月1日"
+    assert ha.normalize_answer("**答案：** 42\n\n说明：……") == "42"
+    assert ha.normalize_answer("第一行就是答案\n第二行是解释") == "第一行就是答案"
+    assert ha.normalize_answer("“带引号的答案”") == "带引号的答案"
+    assert ha.normalize_answer("") == ""
+    print("[通过] 答案后处理测试通过")
+
+
+def test_answer_is_grounded():
+    tool_texts = ["搜索后端：deepseek\n1. [deepseek] 9月粉丝互动榜\n   第一名：来偷浮生的半日闲"]
+    assert ha.answer_is_grounded("来偷浮生的半日闲", tool_texts)
+    assert ha.answer_is_grounded("“来偷浮生的半日闲”。", tool_texts)
+    assert not ha.answer_is_grounded("完全不存在的昵称", tool_texts)
+    assert ha.answer_is_grounded("随便", [])
+    print("[通过] 答案依据匹配测试通过")
+
+
+async def test_maybe_verify_answer():
+    messages = [
+        {"role": "user", "content": "问题"},
+        {"role": "tool", "tool_call_id": "c1", "content": "资料：正确答案是 测试昵称"},
+        {"role": "assistant", "content": "错误答案"},
+    ]
+
+    llm = FakeLLM([{"role": "assistant", "content": "答案：测试昵称"}])
+    result = await ha.maybe_verify_answer("错误答案", messages, llm, deadline=time.monotonic() + 100)
+    assert result == "测试昵称"
+    assert len(llm.calls) == 1 and llm.calls[0] is None
+
+    llm2 = FakeLLM([])
+    result2 = await ha.maybe_verify_answer("测试昵称", messages, llm2, deadline=time.monotonic() + 100)
+    assert result2 == "测试昵称"
+    assert llm2.calls == []
+
+    llm3 = FakeLLM([{"role": "assistant", "content": "不该调用"}])
+    result3 = await ha.maybe_verify_answer("错误答案", messages, llm3, deadline=time.monotonic() + 5)
+    assert result3 == "错误答案"
+    assert llm3.calls == []
+    print("[通过] 答案依据自查测试通过")
+
+
+def test_write_trace_records_tool_calls():
+    with tempfile.TemporaryDirectory() as tmp:
+        original = os.environ.get("HB_WORKDIR")
+        os.environ["HB_WORKDIR"] = tmp
+        try:
+            messages = [
+                {"role": "user", "content": "问题+OCR"},
+                tool_call("c1", "web-search", '{"query": "x"}'),
+                {"role": "tool", "tool_call_id": "c1", "content": "搜索结果"},
+                {"role": "assistant", "content": "最终答案"},
+            ]
+            path = ha.write_trace("原始问题", "最终答案", messages)
+            with open(path, encoding="utf-8") as f:
+                records = [json.loads(line) for line in f if line.strip()]
+
+            # 不传 messages 时保持旧的 2 行格式
+            path2 = ha.write_trace("问题", "答案", None)
+            with open(path2, encoding="utf-8") as f:
+                legacy = [json.loads(line) for line in f if line.strip()]
+        finally:
+            if original is None:
+                os.environ.pop("HB_WORKDIR", None)
+            else:
+                os.environ["HB_WORKDIR"] = original
+    assert [r["role"] for r in records] == ["user", "assistant", "tool", "assistant"]
+    assert records[0]["content"] == "原始问题"
+    assert records[1]["tool_calls"][0]["name"] == "web-search"
+    assert records[2]["name"] == "web-search" and records[2]["tool_call_id"] == "c1"
+    assert records[-1]["content"] == "最终答案"
+    assert [r["role"] for r in legacy] == ["user", "assistant"]
+    print("[通过] trace 记录工具调用测试通过")
+
+
+# ---------- P2 边界测试 ----------
+
+def test_load_cookie_file_boundaries():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "cookies.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump([
+                {"name": "SUB", "value": "abc", "domain": ".weibo.com", "sameSite": "bad"},
+                {"name": "", "value": "x"},
+                {"name": "keep", "value": "v", "domain": ".zhihu.com"},
+                "not-a-dict",
+            ], f)
+        original = os.environ.get("HB_WEIBO_COOKIES")
+        os.environ["HB_WEIBO_COOKIES"] = path
+        try:
+            cookies = ha.load_cookie_file()
+        finally:
+            if original is None:
+                os.environ.pop("HB_WEIBO_COOKIES", None)
+            else:
+                os.environ["HB_WEIBO_COOKIES"] = original
+
+        assert len(cookies) == 2
+        assert cookies[0]["name"] == "SUB"
+        assert cookies[0]["domain"] == ".weibo.cn", "微博 cookie 域名要统一成 .weibo.cn"
+        assert cookies[0]["sameSite"] == "Lax"
+        assert cookies[1]["domain"] == ".zhihu.com", "非微博 cookie 域名应保留"
+    print("[通过] cookie 文件解析边界测试通过")
+
+
+def test_guess_image_ext():
+    assert ha._guess_image_ext("image/jpeg", "https://a.com/x") == ".jpg"
+    assert ha._guess_image_ext("image/webp", "https://a.com/x") == ".webp"
+    assert ha._guess_image_ext("application/octet-stream", "https://a.com/x.PNG?q=1") == ".png"
+    assert ha._guess_image_ext("", "https://a.com/x.jpeg") == ".jpg"
+    assert ha._guess_image_ext("", "https://a.com/x") == ".png"
+    print("[通过] 图片扩展名推断测试通过")
+
+
+def test_compose_browser_output_filters():
+    out = ha.compose_browser_output(
+        title="页面",
+        url="https://example.com",
+        meta_desc="",
+        field_lines=[],
+        text="正文",
+        imgs=[
+            {"src": "https://a.com/1.jpg", "alt": "图1"},
+            {"src": "https://a.com/1.jpg", "alt": "重复"},
+            {"src": "javascript:void(0)", "alt": "非法"},
+        ],
+        anchors=[
+            {"href": "https://example.com/passport/login", "text": "登录"},
+            {"href": "https://example.com/post/1", "text": "帖子1"},
+            {"href": "https://example.com/post/1", "text": "重复"},
+        ],
+        blocked=True,
+    )
+    assert out.count("https://a.com/1.jpg") == 1
+    assert "javascript" not in out
+    assert "passport" not in out
+    assert out.count("https://example.com/post/1") == 1
+    assert "页面被登录墙拦截" in out
+    print("[通过] browser-fetch 输出过滤与去重边界测试通过")
+
+
+async def test_weibo_find_post_all_pages_error():
+    originals = (ha._weibo_warmup, ha._weibo_cookie_dict, ha._fetch_timeline_page)
+    ha._weibo_warmup = lambda cookies: None
+    ha._weibo_cookie_dict = lambda: {}
+    ha._fetch_timeline_page = lambda uid, page, cookies: ("error", [], "HTTP 432")
+    try:
+        out = await ha.weibo_find_post("123456", "9月互动", max_pages=10)
+    finally:
+        ha._weibo_warmup, ha._weibo_cookie_dict, ha._fetch_timeline_page = originals
+    assert "微博时间线抓取失败" in out and "HTTP 432" in out
+    print("[通过] 微博接口全部失败时的报错测试通过")
+
+
+def test_normalize_answer_edges():
+    assert ha.normalize_answer("答案： 「A」。 ") == "A"
+    assert ha.normalize_answer("结论: 42（参考：某站）") == "42"
+    long_first_line = "这是一段超过一百个字的说明文字" * 10
+    result = ha.normalize_answer(long_first_line + "\n答案：最终值")
+    assert result == "最终值"
+    print("[通过] 答案后处理边界测试通过")
+
+
+def test_answer_is_grounded_long():
+    tool_texts = ["资料里提到：2026年9月粉丝互动榜第一名是测试昵称"]
+    long_answer = "根据榜单，2026年9月粉丝互动榜第一名是测试昵称"
+    assert ha.answer_is_grounded(long_answer, tool_texts)
+    assert not ha.answer_is_grounded("完全无关的一段很长很长的结论内容", tool_texts)
+    print("[通过] 长答案依据匹配边界测试通过")
+
+
 async def main():
     test_browser_output_keeps_links_before_body()
     test_to_text_limit()
@@ -527,6 +780,20 @@ async def main():
     await test_duplicate_calls_cached()
     await test_tool_timeout()
     await test_deadline_forces_summary_without_tools()
+    await test_web_search_backends_concurrent()
+    test_harness_tool_definitions_filter_backends()
+    test_extract_attachment_urls()
+    test_ocr_text_usable()
+    test_normalize_answer()
+    test_answer_is_grounded()
+    await test_maybe_verify_answer()
+    test_write_trace_records_tool_calls()
+    test_load_cookie_file_boundaries()
+    test_guess_image_ext()
+    test_compose_browser_output_filters()
+    await test_weibo_find_post_all_pages_error()
+    test_normalize_answer_edges()
+    test_answer_is_grounded_long()
     print("\n全部测试通过")
 
 

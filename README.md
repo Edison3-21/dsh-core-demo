@@ -4,6 +4,8 @@
 
 项目基于课程 `dsh-core-demo` 脚手架扩展，重点实现了 `web-fetch`、`extract-tables`、`profile-data`、`clean-data` 等数据工具，以及完整的命令行 Agent 循环。
 
+同一套 Agent 循环也被复用为 **WebSearch Bench 评测适配器**（`src/harness_agent.py`），支持联网检索、动态页面抓取、图片/榜单读取、微博时间线检索、时间预算与并发工具调用。
+
 ## 功能
 
 - 联网搜索公开数据页面，支持 DeepSeek、Tavily、Serper、DuckDuckGo 多个后端融合
@@ -54,24 +56,68 @@
 | `strip_units` | 转数值前去掉 `°C`、`℃`、`%` 等单位，默认 `true` |
 | `rename_columns` | 重命名列，例如 `{"氣溫": "最低氣溫", "氣溫.1": "最高氣溫"}` |
 
+## 评测 Agent（harness）
+
+`src/harness_agent.py` 是单题单进程的评测入口，由 Runner 以命令行方式调用：
+
+```powershell
+.venv\Scripts\python.exe -m src.harness_agent --baseurl <模型地址> --key <临时密钥> prompt "题目文本"
+```
+
+输出为 `<hb_result>{...json...}</hb_result>`，同时把本轮对话写入 `harness_trace.jsonl`（可用 `HB_WORKDIR` 指定目录）。
+
+评测版在课程工具之外增加了 3 个工具：
+
+| 工具名 | 作用 |
+|---|---|
+| `analyze-image` | 下载网页图片（自动补 Referer、校验图片内容、长图切片）并做 OCR + 视觉分析 |
+| `browser-fetch` | 用 Playwright 打开需要 JavaScript 渲染的页面，返回正文、图片链接和页面链接 |
+| `weibo-find-post` | 直连 `m.weibo.cn` JSON 接口翻博主时间线，按关键词匹配帖子并返回图片链接 |
+
+评测版行为要点：
+
+- **时间预算**：从进程启动计时，默认 210 秒（`HB_DEADLINE_SECONDS` 可调）。剩余不足 25 秒时停止调用工具、强制汇总；模型调用和每个工具调用都受截止时间约束。
+- **工具并发与缓存**：一轮里的非浏览器工具并发执行，`browser-fetch` 串行；同参数调用只执行一次，跨轮复用缓存结果。
+- **工具结果上限 12000 字**：`browser-fetch` 把图片/页面链接放在正文之前，避免长页面把链接截掉。
+- **模型容错**：临时错误自动重试；仍失败时先不带工具再问一次，再退回到从工具结果提取答案。
+- **答案后处理**：去掉“答案：”前缀、成对引号、来源尾巴；短答案在工具结果里找不到依据且时间充足时，让模型对照资料自查一次。
+- **搜索后端**：`web-search` 并发调用所有已配置后端（单个后端 12 秒超时）；`backend` 枚举按实际可用后端裁剪，不暴露已禁用的 DuckDuckGo。
+- **微博 cookie**：把浏览器插件导出的 cookie JSON 放到 `HB_WEIBO_COOKIES`（默认 `/root/.cache/weibo_cookies.json`）以读取第 2 页及之后的帖子。
+
+常用环境变量：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `HB_MODEL` | `default` | 评测模型名 |
+| `HB_DEADLINE_SECONDS` | `210` | 单题总时间预算（秒） |
+| `HB_WEIBO_SECONDS` | `75` | 微博时间线检索预算（秒） |
+| `HB_WEIBO_COOKIES` | `/root/.cache/weibo_cookies.json` | 微博登录 cookie 文件 |
+| `HB_BROWSER_DIR` | `/root/.cache/dsh-browser-profile` | 浏览器持久化 profile 目录 |
+| `HB_ATTACH_DIR` | `/tmp/harness_attachments` | 附件与图片缓存目录 |
+| `HB_WORKDIR` | 当前目录 | `harness_trace.jsonl` 输出目录 |
+| `HB_LOG_PATH` | `/tmp/harness_answers.jsonl` | 题目与答案日志 |
+
 ## 项目结构
 
 ```text
 dsh-core-demo/
 ├─ src/
-│  ├─ tui.py          # 命令行聊天入口
-│  ├─ agent.py        # Agent 主循环
-│  ├─ llm.py          # DeepSeek 调用与错误处理
-│  ├─ tools.py        # web-search / web-fetch / extract-tables
-│  ├─ data_tools.py   # profile-data / clean-data
-│  ├─ config.py       # 环境变量和目录配置
-│  ├─ log.py          # 过程日志
-│  └─ core/           # dsh 会话与事件基础模块
+│  ├─ tui.py            # 命令行聊天入口
+│  ├─ agent.py          # Agent 主循环（重试、超时、并发、缓存）
+│  ├─ agent_once.py     # 单轮非交互入口
+│  ├─ harness_agent.py  # 评测适配器（搜索/浏览器/图片/微博工具与答案后处理）
+│  ├─ llm.py            # DeepSeek 调用与错误处理
+│  ├─ tools.py          # web-search / web-fetch / extract-tables
+│  ├─ data_tools.py     # profile-data / clean-data
+│  ├─ config.py         # 环境变量和目录配置
+│  ├─ log.py            # 过程日志
+│  └─ core/             # dsh 会话与事件基础模块
 ├─ data/
-│  ├─ sample/         # 示例脏数据（会提交）
-│  ├─ raw/            # 抓取结果（不上传）
-│  └─ cleaned/        # 清洗结果（不上传）
-├─ test_session.py    # 回归测试
+│  ├─ sample/           # 示例脏数据（会提交）
+│  ├─ raw/              # 抓取结果（不上传）
+│  └─ cleaned/          # 清洗结果（不上传）
+├─ test_session.py      # 课程版回归测试
+├─ test_harness.py      # 评测适配器回归测试
 ├─ requirements.txt
 ├─ .env.example
 └─ .gitignore
@@ -193,13 +239,21 @@ python -m src.tui --no-log
 
 ## 测试
 
-运行全部测试：
+运行课程版回归测试（16 项）：
 
 ```powershell
 .venv\Scripts\python.exe test_session.py
 ```
 
-当前共 16 项测试，覆盖：
+运行评测适配器测试（30 项，不联网、不启动浏览器）：
+
+```powershell
+.venv\Scripts\python.exe test_harness.py
+```
+
+`test_harness.py` 覆盖：工具结果长度与链接前置、图片 Referer/魔数校验/长图切片/视觉提示词、微博关键词匹配与帖子解析、并发翻页与登录墙、模型重试与兜底、工具并发/串行/缓存/超时、时间预算强制汇总、多后端搜索并发与超时、OCR 可信度过滤、答案后处理与依据自查、trace 记录。
+
+`test_session.py` 覆盖：
 
 - Session 事件与会话
 - 上下文裁剪
@@ -240,12 +294,13 @@ python -m src.tui --no-log
 
 ## 当前限制
 
-- 只能抓取静态 HTML，JavaScript 动态渲染的页面可能提取不到正文
-- 只处理 HTML `<table>`，不支持 PDF、图片表格
+- 课程版 `web-fetch` 只能抓取静态 HTML；JavaScript 动态渲染的页面需要评测版的 `browser-fetch`
+- `extract-tables` 只处理 HTML `<table>`；PDF 由 `web-fetch` 提取文本，图片表格需要评测版的 `analyze-image`
 - 清洗是规则式基础清洗，没有异常值检测、日期标准化、按业务主键去重
 - 对话上下文保存在内存中，`/clear` 或重启后清空
-- 单 Agent 顺序执行工具，没有并行和多 Agent 协作
-- 搜索后端依赖网络和密钥：DeepSeek 复用现有密钥最稳定；DuckDuckGo 在部分网络环境会超时，属于正常回退
+- 评测版 `browser-fetch` 受 Playwright 持久化 profile 限制必须串行，其余工具可并发
+- 搜索后端依赖网络和密钥：DeepSeek 复用现有密钥最稳定；DuckDuckGo 在部分网络环境会超时，评测版已禁用它
+- 微博时间线第 2 页起需要有效登录 cookie，没有 cookie 时只能拿到登录墙提示
 
 ## 中期检查对照
 
