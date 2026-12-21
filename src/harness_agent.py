@@ -345,27 +345,6 @@ async def browser_fetch(url):
         return f"浏览器抓取失败：{e}"
 
 
-async def pre_search(question):
-    """回答前先抓题面 URL 并检索一次，给模型提供基础证据。"""
-    parts = []
-    urls = re.findall(r"https?://[^\s)）]+", question)
-    for url in urls[:2]:
-        try:
-            text = await tools_module.fetch_page(url)
-            parts.append(f"预抓取 {url}：\n{text[:1500]}")
-        except Exception as e:
-            parts.append(f"预抓取 {url} 失败：{e}")
-
-    query = question.strip()[:120]
-    if query:
-        try:
-            result = await harness_web_search(query, backend="deepseek")
-            parts.append(f"预搜索：{query}\n{result[:2500]}")
-        except Exception as e:
-            parts.append(f"预搜索失败：{e}")
-    return "\n\n".join(parts)
-
-
 async def weibo_find_post(user, keyword, max_pages=60):
     """按博主昵称和关键词翻微博时间线，返回匹配帖子正文和图片链接。"""
     try:
@@ -600,12 +579,6 @@ async def main():
             tool_defs, tools_map, max_step = [], {}, 1
     else:
         run_prompt = args.text
-        try:
-            evidence = await pre_search(args.text)
-            if evidence:
-                run_prompt += "\n\n预检索结果（仅作参考，请核对）：\n" + evidence
-        except Exception as e:
-            print(f"预检索失败：{e}", file=sys.stderr)
         tool_defs = TOOL_DEFINITIONS + [
             ANALYZE_IMAGE_DEFINITION,
             BROWSER_FETCH_DEFINITION,
