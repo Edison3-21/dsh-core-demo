@@ -70,7 +70,7 @@ class LLM:
                     ],
                 }
             ],
-            temperature=0.2,
+            temperature=0,
         )
         return (resp.choices[0].message.content or "").strip()
 

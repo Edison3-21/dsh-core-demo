@@ -567,7 +567,10 @@ async def main():
             vision_text = ""
             try:
                 vision_text = await asyncio.wait_for(
-                    llm.describe_image(path, f"请分析图片并回答问题：{question}"),
+                    llm.describe_image(
+                        path,
+                        f"请分析图片并回答问题：{question}。如果是折线图，请按整数刻度逐点比较两条曲线的数值高低，逐个列出满足条件的刻度，不要只凭整体趋势估计。",
+                    ),
                     timeout=10,
                 )
             except Exception as e:
