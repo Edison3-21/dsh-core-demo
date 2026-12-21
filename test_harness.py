@@ -1,0 +1,347 @@
+import asyncio
+import os
+import tempfile
+
+from PIL import Image
+
+import src.agent as agent_module
+import src.harness_agent as ha
+from src.agent import MAX_TOOL_RESULT_CHARS, run_agent, to_text
+from src.llm import LLMError
+
+agent_module.LLM_RETRY_DELAY = 0
+
+
+class FakeLLM:
+    """按顺序返回预设消息；raise_times > 0 时先抛若干次 LLMError。"""
+
+    def __init__(self, replies, raise_times=0, retryable=True):
+        self.replies = list(replies)
+        self.raise_times = raise_times
+        self.retryable = retryable
+        self.calls = []
+
+    async def generate(self, messages, tools=None):
+        self.calls.append(tools)
+        if self.raise_times > 0:
+            self.raise_times -= 1
+            raise LLMError("模型服务暂时不可用", retryable=self.retryable)
+        if not self.replies:
+            return {"role": "assistant", "content": "兜底回答"}
+        return self.replies.pop(0)
+
+
+def tool_call(call_id, name, arguments):
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments},
+            }
+        ],
+    }
+
+
+# ---------- P0-1 工具结果截断 ----------
+
+def test_browser_output_keeps_links_before_body():
+    text = ("很长的正文内容" * 900)[: ha.BROWSER_MAX_TEXT]
+    imgs = [{"src": f"https://wx1.sinaimg.cn/large/pic{i}.jpg", "alt": "榜单"} for i in range(20)]
+    anchors = [{"href": f"https://m.weibo.cn/detail/{i}", "text": f"帖子{i}"} for i in range(30)]
+    fields = [f"nickname: 测试用户{i}" for i in range(20)]
+
+    out = ha.compose_browser_output(
+        "测试页", "https://m.weibo.cn/detail/1", "页面描述", fields, text, imgs, anchors, False
+    )
+    trimmed = to_text(out)
+
+    assert "https://wx1.sinaimg.cn/large/pic0.jpg" in trimmed
+    assert "https://wx1.sinaimg.cn/large/pic19.jpg" in trimmed
+    assert "https://m.weibo.cn/detail/0" in trimmed
+    assert "https://m.weibo.cn/detail/29" in trimmed
+    assert "已截断" not in trimmed, "完整输出不应该超过工具结果上限"
+    assert trimmed.index("图片链接：") < trimmed.index("渲染后正文："), "链接必须在正文前面"
+    assert trimmed.index("页面链接：") < trimmed.index("渲染后正文：")
+    print("[通过] browser-fetch 链接前置 + 预算测试通过")
+
+
+def test_to_text_limit():
+    long_text = "a" * (MAX_TOOL_RESULT_CHARS + 500)
+    out = to_text(long_text)
+    assert out.endswith("...[结果过长已截断]")
+    assert len(out) <= MAX_TOOL_RESULT_CHARS + 30
+    assert MAX_TOOL_RESULT_CHARS >= 12000
+    print("[通过] 工具结果长度上限测试通过")
+
+
+# ---------- P0-2 视觉链路 ----------
+
+def test_image_headers_referer():
+    assert ha._image_headers("https://wx1.sinaimg.cn/large/abc.jpg")["Referer"] == "https://weibo.com/"
+    assert ha._image_headers("https://pic1.zhimg.com/abc.jpg")["Referer"] == "https://www.zhihu.com/"
+    assert "Referer" not in ha._image_headers("https://example.com/a.png")
+    print("[通过] 图片下载 Referer 测试通过")
+
+
+def test_looks_like_image():
+    assert ha._looks_like_image(b"\xff\xd8\xff\xe0" + b"0" * 10)
+    assert ha._looks_like_image(b"\x89PNG\r\n\x1a\n" + b"0" * 10)
+    assert ha._looks_like_image(b"GIF89a" + b"0" * 10)
+    assert not ha._looks_like_image("<html>请登录</html>".encode("utf-8"))
+    assert not ha._looks_like_image(b"")
+    print("[通过] 图片内容校验测试通过")
+
+
+def test_prepare_image_tiles():
+    with tempfile.TemporaryDirectory() as tmp:
+        # 长图：4000px 高，底部有红色标记
+        long_path = os.path.join(tmp, "long.png")
+        img = Image.new("RGB", (300, 4000), "white")
+        for y in range(3900, 4000):
+            for x in range(0, 300, 30):
+                img.putpixel((x, y), (255, 0, 0))
+        img.save(long_path)
+
+        tiles = ha.prepare_image_tiles(long_path, max_height=1600, overlap=120, max_tiles=4)
+        assert len(tiles) >= 3
+        for tile in tiles:
+            with Image.open(tile) as t:
+                assert t.height <= 1600
+                assert t.format == "JPEG"
+        with Image.open(tiles[-1]) as last:
+            r, g, _b = last.convert("RGB").getpixel((0, last.height - 1))
+            assert r > 120 and g < 80 and r - g > 80, "最后一张切片必须覆盖图片底部"
+
+        # 小图只生成一张
+        small_path = os.path.join(tmp, "small.png")
+        Image.new("RGB", (300, 400), "white").save(small_path)
+        assert len(ha.prepare_image_tiles(small_path)) == 1
+
+        # 超长图先等比缩小，保证不超过 max_tiles 张
+        huge_path = os.path.join(tmp, "huge.png")
+        Image.new("RGB", (300, 9000), "white").save(huge_path)
+        huge_tiles = ha.prepare_image_tiles(huge_path, max_tiles=4)
+        assert len(huge_tiles) == 4
+    print("[通过] 长图切片测试通过")
+
+
+def test_vision_prompt():
+    ranking = ha.build_vision_prompt("排名第一的粉丝昵称是什么？")
+    assert "榜单/表格" in ranking
+    assert "折线图" not in ranking
+    chart = ha.build_vision_prompt("折线图中哪个月数值最高")
+    assert "折线图" in chart
+    print("[通过] 视觉提示词按题型生成测试通过")
+
+
+# ---------- P0-3 微博直连接口 ----------
+
+def test_normalize_month_and_keyword():
+    assert ha.normalize_month_text("九月粉丝榜") == "9月粉丝榜"
+    assert ha.normalize_month_text("十二月榜") == "12月榜"
+    assert ha.normalize_month_text("09月榜") == "9月榜"
+
+    assert ha.keyword_matches("9月粉丝互动榜来啦", "9月互动")
+    assert ha.keyword_matches("【九月粉丝互动榜】公布", "9月互动")
+    assert ha.keyword_matches("9月粉丝互动榜", "9月 互动")
+    assert ha.keyword_matches("2026年9月粉丝互动榜", "2026年9月互动")
+    assert ha.keyword_matches("任意内容", "")
+    assert not ha.keyword_matches("8月粉丝互动榜", "9月互动")
+    assert not ha.keyword_matches("9月粉丝互动榜", "10月互动")
+    assert not ha.keyword_matches("2025年9月粉丝互动榜", "2026年9月互动")
+    print("[通过] 微博关键词模糊匹配测试通过")
+
+
+def test_extract_weibo_post():
+    mblog = {
+        "id": "123456",
+        "created_at": "Tue Sep 01 12:00:00 +0800 2026",
+        "text": "9月粉丝互动榜来啦<br />第一名：<a href='/n/abc'>@测试昵称</a>&nbsp;",
+        "pics": [{"large": {"url": "https://wx1.sinaimg.cn/large/a.jpg"}}],
+        "retweeted_status": {"pics": [{"url": "https://wx2.sinaimg.cn/large/b.jpg"}]},
+        "page_info": {"page_pic": {"url": "https://wx3.sinaimg.cn/large/c.jpg"}},
+    }
+    post = ha.extract_weibo_post(mblog)
+    assert post["id"] == "123456"
+    assert "9月粉丝互动榜" in post["text"]
+    assert "<" not in post["text"] and "&nbsp;" not in post["text"]
+    assert post["pics"] == [
+        "https://wx1.sinaimg.cn/large/a.jpg",
+        "https://wx2.sinaimg.cn/large/b.jpg",
+        "https://wx3.sinaimg.cn/large/c.jpg",
+    ]
+    assert post["link"] == "https://m.weibo.cn/detail/123456"
+    print("[通过] 微博帖子解析（含转发/文章图）测试通过")
+
+
+def test_parse_timeline_payload():
+    ok_data = {
+        "ok": 1,
+        "data": {"cards": [{"mblog": {"id": "1", "text": "9月粉丝互动榜", "pics": []}}]},
+    }
+    status, posts = ha.parse_timeline_payload(ok_data)
+    assert status == "ok" and len(posts) == 1
+
+    status, posts = ha.parse_timeline_payload({"ok": 0, "msg": "请先登录"})
+    assert status == "login_wall" and posts == []
+
+    status, posts = ha.parse_timeline_payload({"ok": 0, "msg": "这里还没有内容"})
+    assert status == "empty" and posts == []
+
+    assert ha.parse_timeline_payload("not dict") == ("not_json", [])
+    print("[通过] 微博时间线接口状态解析测试通过")
+
+
+def test_find_uid_in_search():
+    data = {
+        "data": {"cards": [{"card_group": [{"user": {"screen_name": "测试博主", "id": 777}}]}]}
+    }
+    assert ha.find_uid_in_search(data, "测试博主") == "777"
+    assert ha.find_uid_in_search(data, "不存在的博主") is None
+    print("[通过] 微博 UID 查找测试通过")
+
+
+async def test_weibo_find_post_flow():
+    pages = {
+        1: ("ok", [{"id": "1", "created_at": "t1", "text": "8月粉丝互动榜", "pics": [], "link": ""}], ""),
+        2: ("ok", [{
+            "id": "2",
+            "created_at": "t2",
+            "text": "9月粉丝互动榜公布",
+            "pics": ["https://wx1.sinaimg.cn/large/rank.jpg"],
+            "link": "https://m.weibo.cn/detail/2",
+        }], ""),
+        3: ("ok", [], ""),
+    }
+    originals = (ha._weibo_warmup, ha._weibo_cookie_dict, ha._fetch_timeline_page)
+    ha._weibo_warmup = lambda cookies: None
+    ha._weibo_cookie_dict = lambda: {}
+    ha._fetch_timeline_page = lambda uid, page, cookies: pages.get(page, ("ok", [], ""))
+    try:
+        out = await ha.weibo_find_post("123456", "9月互动", max_pages=10)
+    finally:
+        ha._weibo_warmup, ha._weibo_cookie_dict, ha._fetch_timeline_page = originals
+
+    assert "9月粉丝互动榜" in out
+    assert "https://wx1.sinaimg.cn/large/rank.jpg" in out
+    assert "https://m.weibo.cn/detail/2" in out
+    assert "8月粉丝互动榜" not in out
+    print("[通过] 微博时间线并发翻页 + 命中即停测试通过")
+
+
+async def test_weibo_find_post_login_wall():
+    originals = (ha._weibo_warmup, ha._weibo_cookie_dict, ha._fetch_timeline_page)
+    ha._weibo_warmup = lambda cookies: None
+    ha._weibo_cookie_dict = lambda: {}
+    ha._fetch_timeline_page = lambda uid, page, cookies: ("login_wall", [], "")
+    try:
+        out = await ha.weibo_find_post("123456", "9月互动", max_pages=10)
+    finally:
+        ha._weibo_warmup, ha._weibo_cookie_dict, ha._fetch_timeline_page = originals
+    assert "登录" in out
+    print("[通过] 微博登录墙提示测试通过")
+
+
+# ---------- P0-4 模型报错重试与兜底 ----------
+
+async def test_llm_retry_success():
+    llm = FakeLLM([{"role": "assistant", "content": "重试后成功"}], raise_times=1)
+    messages = []
+    answer = await run_agent("问题", messages, llm, [], {}, max_step=1)
+    assert answer == "重试后成功"
+    assert len(llm.calls) == 2
+    assert messages[-1] == {"role": "assistant", "content": "重试后成功"}
+    print("[通过] 模型临时错误自动重试测试通过")
+
+
+async def test_llm_non_retryable():
+    llm = FakeLLM([], raise_times=5, retryable=False)
+    messages = [{"role": "user", "content": "旧问题"}, {"role": "assistant", "content": "旧回答"}]
+    answer = await run_agent("新问题", messages, llm, [], {}, max_step=1)
+    assert answer is None
+    assert len(llm.calls) == 1, "不可重试错误不应重试或兜底再调模型"
+    assert messages == [{"role": "user", "content": "旧问题"}, {"role": "assistant", "content": "旧回答"}]
+    print("[通过] 不可重试错误回滚测试通过")
+
+
+async def test_llm_failure_falls_back_to_tool_result():
+    async def fake_tool(query):
+        return (
+            "综合回答：测试昵称\n"
+            "搜索后端：deepseek\n"
+            "1. [deepseek] 9月粉丝互动榜\n"
+            "   https://example.com/post\n"
+            "   9月粉丝互动榜公布"
+        )
+
+    class DeadLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def generate(self, messages, tools=None):
+            self.calls += 1
+            if self.calls == 1:
+                return tool_call("c1", "web-search", '{"query": "9月互动榜"}')
+            raise LLMError("请求超时")
+
+    messages = []
+    llm = DeadLLM()
+    answer = await run_agent(
+        "9月互动榜第一是谁", messages, llm, [{"type": "function"}],
+        {"web-search": fake_tool}, max_step=3,
+    )
+    assert answer == "测试昵称"
+    assert messages[-1] == {"role": "assistant", "content": "测试昵称"}
+    assert llm.calls == 1 + agent_module.LLM_RETRIES + 1
+    print("[通过] 模型失败时从工具结果兜底测试通过")
+
+
+async def test_failure_mid_turn_rolls_back_cleanly():
+    async def broken_tool(query):
+        return "搜索失败：所有后端都没有返回结果。"
+
+    class HalfLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def generate(self, messages, tools=None):
+            self.calls += 1
+            if self.calls == 1:
+                return tool_call("c1", "web-search", '{"query": "x"}')
+            raise LLMError("请求超时")
+
+    messages = []
+    answer = await run_agent(
+        "问题", messages, HalfLLM(), [{"type": "function"}],
+        {"web-search": broken_tool}, max_step=3,
+    )
+    assert answer is None
+    assert messages == [], "失败后不应留下悬空的 tool_calls"
+    print("[通过] 回合中途失败回滚测试通过")
+
+
+async def main():
+    test_browser_output_keeps_links_before_body()
+    test_to_text_limit()
+    test_image_headers_referer()
+    test_looks_like_image()
+    test_prepare_image_tiles()
+    test_vision_prompt()
+    test_normalize_month_and_keyword()
+    test_extract_weibo_post()
+    test_parse_timeline_payload()
+    test_find_uid_in_search()
+    await test_weibo_find_post_flow()
+    await test_weibo_find_post_login_wall()
+    await test_llm_retry_success()
+    await test_llm_non_retryable()
+    await test_llm_failure_falls_back_to_tool_result()
+    await test_failure_mid_turn_rolls_back_cleanly()
+    print("\n全部测试通过")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

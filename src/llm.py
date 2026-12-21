@@ -21,6 +21,11 @@ SYSTEM_PROMPT = """你是“数据爬虫与清洗”课程项目的智能助手�
 class LLMError(Exception):
     """调用大模型失败。异常信息是给用户看的中文提示。"""
 
+    def __init__(self, message, retryable=True):
+        super().__init__(message)
+        # 密钥无效、请求参数错误重试也没用；超时、限流、5xx 等属于临时错误
+        self.retryable = retryable
+
 
 class LLM:
     def __init__(self, api_key=None, base_url=None, model=None, timeout=60.0, system_prompt=None):
@@ -89,7 +94,7 @@ class LLM:
         try:
             resp = await self.client.chat.completions.create(**kwargs)
         except openai.AuthenticationError:
-            raise LLMError("API 密钥无效，请检查 .env 中的 DEEPSEEK_API_KEY。") from None
+            raise LLMError("API 密钥无效，请检查 .env 中的 DEEPSEEK_API_KEY。", retryable=False) from None
         except openai.APITimeoutError:
             raise LLMError("请求超时，请检查网络后重试。") from None
         except openai.APIConnectionError:
@@ -97,7 +102,7 @@ class LLM:
         except openai.RateLimitError:
             raise LLMError("请求太频繁或账户额度不足，请稍后再试。") from None
         except openai.BadRequestError:
-            raise LLMError("请求参数有误（可能是对话太长），可以输入 /clear 清空上下文后重试。") from None
+            raise LLMError("请求参数有误（可能是对话太长），可以输入 /clear 清空上下文后重试。", retryable=False) from None
         except openai.APIStatusError as e:
             detail = ""
             try:
